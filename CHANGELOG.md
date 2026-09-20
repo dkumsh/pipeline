@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.1] - 2026-09-20
 
 ### Fixed
 
@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "produced by no stage" role. Previously such a graph built; with a `Prev`
   reader on the slot the end-of-cycle reset (`External`) or the never-dirty glue
   (`Arg`) silently hid the writer's update from that reader.
+
+### Changed
+
+- `pipeline_graph::GraphError` gains the `WriterOnCallerFed` variant; an
+  exhaustive `match` on it needs a new arm. Cargo treats 0.9.0 → 0.9.1 as
+  compatible, and a graph that hits the new error was already misbehaving.
 
 ## [0.9.0] - 2026-09-20
 
