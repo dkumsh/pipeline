@@ -2,7 +2,7 @@
 
 ## Status
 
-**Accepted and implemented** (unreleased at the time of writing; see `CHANGELOG.md`).
+**Accepted and implemented** in 0.9.0 (see `CHANGELOG.md`).
 
 Surface: `#[prev]` parameter attribute in `pipeline-dsl`, `Prev(slot)` port in
 `pipeline-graph`, `kind: "prev"` edges in `pipeline-diagram`. Tests:

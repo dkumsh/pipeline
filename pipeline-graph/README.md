@@ -13,7 +13,7 @@ A single dependency — `pipeline-graph` re-exports the value layer:
 
 ```toml
 [dependencies]
-pipeline-graph = "0.8"
+pipeline-graph = "0.9"
 ```
 
 (Optionally also depend on `pipeline-core` to refer to the value types under the
