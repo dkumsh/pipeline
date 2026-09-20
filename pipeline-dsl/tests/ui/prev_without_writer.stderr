@@ -1,0 +1,5 @@
+error: variable 'x' is read but never produced by any stage or passed via constructor args/context
+ --> tests/ui/prev_without_writer.rs:9:14
+  |
+9 |     pub fn a(#[prev] x: &Value<u32>, #[unused] y: &mut Value<u32>) {}
+  |              ^

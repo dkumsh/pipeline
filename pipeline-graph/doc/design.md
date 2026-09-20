@@ -107,12 +107,13 @@ enum Role { Internal, External, Arg }
 ### `Port` — a typed declaration of *use*
 
 ```rust
-pub struct Input<T>(pub Slot<T>);   // stage reads this node  → &T
+pub struct Input<T>(pub Slot<T>);   // stage reads this node  → &T   (after its writer)
 pub struct Output<T>(pub Slot<T>);  // stage writes this node → &mut T
+pub struct Prev<T>(pub Slot<T>);    // stage reads this node  → &T   (before its writer)
 ```
 
 A port wraps a `Slot<T>` **plus a direction**. Each port knows `id()`,
-`access()` (`Input`/`Output`, which drives wiring), and `fetch(store)` (produce
+`access()` (`Input`/`Output`/`Prev`, which drives wiring), and `fetch(store)` (produce
 the typed reference). **The declaration is the capability**: a stage body
 receives exactly the references its ports declare and cannot reach any other
 node.
@@ -157,7 +158,7 @@ analogue of `controlflow_break`). Reset still runs afterward.
 
 ```text
 Slot<T>            id + type (a key; Copy; no data)
-  │  Input(_) / Output(_)  ── adds direction → a Port
+  │  Input(_) / Output(_) / Prev(_)  ── adds direction → a Port
   ▼
 Port::fetch(store) ── id → Store.nodes[id] → DataNode.ptr.cast::<T>() ──► &T / &mut T
   ▲                                                                       (transient)
@@ -176,8 +177,9 @@ Store              owns Vec<DataNode>; each DataNode owns one boxed T
    returning `Result<Pipeline, GraphError>`.
 4. **`compute()`** runs stages in topological order, stopping early on
    `Flow::Break`, then clears the per-cycle dirty state of every written and
-   external node. Between cycles the caller commits into external nodes and
-   reads outputs.
+   external node. A node with `Prev` readers is the exception: it is cleared
+   when execution reaches its writer's position instead (see [D4](#d4)).
+   Between cycles the caller commits into external nodes and reads outputs.
 
 ---
 
@@ -207,15 +209,18 @@ which is more testable and reusable.
 1. **intra-stage disjointness** — a stage may not list the same node twice (nor
    both read and write it; use `Output` and read through the `&mut`);
 2. **single-writer** — each node has ≤1 writing stage;
-3. **missing-producer** — each read node has a writer or is `External`/`Arg`;
+3. **missing-producer** — each `Input` node has a writer or is `External`/`Arg`;
+   each `Prev` node has a writer (`GraphError::PrevWithoutWriter` otherwise);
 4. **acyclic** — topological sort must cover all stages, else `GraphError::Cycle`.
+   A stage that `Prev`-reads a node and is also downstream of that node's writer
+   is a genuine cycle: it asks for two epochs of one node in one call.
 
 These are the same guarantees the macro enforces at compile time, moved to
 startup. They also *justify the `unsafe`* on the value path: because aliasing
 and single-writer are proven up front and execution is sequential, the per-stage
 reference fetch is a plain pointer reborrow with no runtime borrow check.
 
-### D4 — Reuse the value layer; node roles drive reset
+### D4 — Reuse the value layer; node roles drive reset  <a id="d4"></a>
 
 The crate does not reinvent values: it reuses `Value` / `Vector` / `Buckets` and
 the `Reset` trait from `pipeline-core` (imported as `pipeline`) unchanged. `Reset` clears per-cycle
@@ -224,10 +229,19 @@ resets every node that is `External` or has a writer; `Arg` nodes are never
 reset. This makes the dirty-driven incremental recompute pattern (recompute only
 what changed) work identically to the static pipeline.
 
+A node with `Prev` readers moves its reset to its **writer's scheduled
+position**, before the writer's skip check and whether or not the writer body
+runs. Its `Prev` readers are all ordered before the writer, so they see the
+dirtiness the previous cycle's write left behind; then the node is cleared just
+in time for the new write. Without this, the end-of-cycle reset would erase the
+only signal a `stage_skip_when_clean` `Prev` reader has that the state changed.
+A `Flow::Break` before the writer's position leaves the node dirty, so those
+readers run again next cycle.
+
 ### D5 — Topological sort, deterministic  <a id="d5"></a>
 
 `build()` derives execution order from data dependencies (writer → reader edges
-over nodes) via Kahn's algorithm, with ties broken by registration index
+for `Input`, reader → writer edges for `Prev`) via Kahn's algorithm, with ties broken by registration index
 (`BinaryHeap<Reverse<usize>>`) for determinism. Stages can be registered in any
 order — including leaf-first — and still execute correctly.
 
@@ -257,6 +271,11 @@ extension without changing the model.
 - **`Input`/`Output`**, not `Read`/`Write` — this is a dataflow graph; ports are
   inputs and outputs. (`In`/`Out` was rejected: `In` collides visually with the
   `in` keyword and is a poor identifier.)
+- **`Prev`**, not `Delayed`/`Feedback` — it names what the *reader* gets (the
+  previous epoch's value), which is the precise semantic; the edge reversal and
+  the reset placement follow from that. Slot-level "this slot is delayed" was
+  rejected because a slot can legitimately have both pre-write and post-write
+  readers in one cycle. See `docs/previous-epoch-reads-rfc.md`.
 
 ---
 
@@ -269,12 +288,14 @@ extension without changing the model.
 | Wiring rules | enforced by the macro/compiler | enforced by `build()` (same rules) |
 | Field/value types | struct fields | `DataNode` cells; typed via `Slot<T>` |
 | Direction | `&T` / `&mut T` in signatures | `Input` / `Output` ports |
+| Feedback across cycles | `#[prev] x: &T` | `Prev(slot)` port |
 | Errors | compile errors | `GraphError` at `build()` |
 | Diagram | compile-time (PUML/HTML) | runtime DOT/HTML |
 | Value layer | `Value`/`Vector`/`Buckets`/`Reset` | identical (reused) |
 
 **Preserved:** name/handle binding, direction-by-port, single-writer,
-missing-producer, topological order, per-cycle reset, early-exit.
+missing-producer, topological order, per-cycle reset, previous-epoch reads,
+early-exit.
 **Traded:** wiring errors surface at startup (not compile time); a small,
 encapsulated core of `unsafe` replaces compile-time-checked field access.
 

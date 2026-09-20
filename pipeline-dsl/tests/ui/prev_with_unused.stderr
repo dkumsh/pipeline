@@ -1,0 +1,5 @@
+error: #[prev] parameter 'x' cannot be `#[unused]`
+ --> tests/ui/prev_with_unused.rs:9:14
+  |
+9 |     pub fn a(#[prev] #[unused] x: &Value<u32>, #[unused] y: &mut Value<u32>) {}
+  |              ^

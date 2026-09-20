@@ -54,8 +54,9 @@ assert_eq!(p.get(total).get_valid(), Some(&60));
 
 - **Typed handles (`Slot<T>`)** — value type-safety is a compile-time property;
   no `Any`, no downcast.
-- **`Input`/`Output` ports** — a stage receives exactly the references it
-  declares, as separate args (closures *and* free `fn`s).
+- **`Input`/`Output`/`Prev` ports** — a stage receives exactly the references it
+  declares, as separate args (closures *and* free `fn`s). `Prev(slot)` reads the
+  slot as it was at the start of the cycle (feedback, below).
 - **`build()`** — validates single-writer, missing-producer, intra-stage
   disjointness, and acyclicity, then topologically sorts (registration order
   doesn't matter).
@@ -100,6 +101,37 @@ counts into rates (`stage.ran / age`) or utilization (`stage.time / age`).
 (Enabling this means every `slot::<T>` now also requires `T: Updated` so the
 engine can query its dirtiness — `Value`/`Vector`/`Buckets` satisfy it; a custom
 slot type must `impl Updated`. `arg` and context are unaffected.)
+
+### Feedback across cycles: `Prev(slot)`
+
+An iterative algorithm reads its state, computes, and mutates that same state for
+the *next* `compute()`. With `Input`/`Output` alone that is a cycle and `build()`
+rejects it. Declare the read as `Prev(slot)` instead: the stage observes the
+slot's value from the **start** of this cycle and is ordered **before** the
+slot's writer (a write-after-read edge, `reader -> writer`). Each `compute()` is
+one iteration and still a DAG; the loop is closed by the state persisting
+between calls.
+
+```rust
+g.stage("search",  (Prev(residual), Output(path)),      search);
+g.stage("augment", (Input(path),    Output(residual)),  augment);
+```
+
+- A `Prev` slot must have a stage writer (`GraphError::PrevWithoutWriter`
+  otherwise). A slot may have both `Prev` readers (before the writer) and `Input`
+  readers (after it); a stage needing both orderings is a real cycle.
+- **Dirtiness follows the ordering.** A slot with `Prev` readers is reset at its
+  writer's position (before the writer's skip check, whether or not the writer
+  runs) instead of at the end of the cycle, so a write in cycle N is dirty for its
+  `Prev` readers in cycle N+1 and a `stage_skip_when_clean` reader wakes exactly
+  when the state changed. A `Break` before the writer's position leaves the slot
+  dirty.
+- Seed the initial state with `Graph::set` / `Pipeline::get_mut` before the first
+  `compute()`.
+- `dot()` draws a `Prev` read dashed and labelled `prev`; `diagram_json()` marks
+  it with `"kind": "prev"`.
+
+Design notes: [`docs/previous-epoch-reads-rfc.md`](../docs/previous-epoch-reads-rfc.md).
 
 ### Interactive HTML diagram
 
@@ -202,7 +234,7 @@ Part of the **pipeline** family — a shared value layer with two front-ends:
 |---|---|
 | [`pipeline-core`] | the value layer (`Value`/`Vector`/`Buckets` + `Reset`), imported as `pipeline` |
 | [`pipeline-dsl`] | **static** front-end: derive the graph at compile time with `#[pipeline]`/`#[stage]` |
-| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`) |
+| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`/`Prev`) |
 
 Graph fixed and known at compile time? Prefer [`pipeline-dsl`] — its compile-time
 checks and zero runtime wiring cost.

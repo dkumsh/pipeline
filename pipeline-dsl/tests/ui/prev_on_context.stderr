@@ -1,0 +1,5 @@
+error: #[prev] parameter 'db' cannot be a context parameter
+ --> tests/ui/prev_on_context.rs:9:14
+  |
+9 |     pub fn a(#[prev] db: &u32, #[unused] y: &mut Value<u32>) {}
+  |              ^

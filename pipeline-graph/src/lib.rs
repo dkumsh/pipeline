@@ -11,7 +11,7 @@
 //! Slots are typed handles ([`Slot<T>`]); the *only* way to touch a node is
 //! through its handle, so value **type-correctness is a compile-time property**
 //! of the handle — no `Any`, no downcast. A stage declares its read/write set as
-//! its ports (`Input(slot)` / `Output(slot)`), and its closure receives **exactly**
+//! its ports (`Input(slot)` / `Output(slot)` / `Prev(slot)`), and its closure receives **exactly**
 //! those typed references, so it cannot reach an undeclared node — that is, the
 //! declaration *is* the capability. [`Graph::build`] then proves the wiring
 //! invariants once (single-writer, missing-producer, intra-stage disjointness,
@@ -22,6 +22,23 @@
 //! The only type erasure lives in the node store (a raw pointer plus a drop and
 //! a reset function pointer captured where the concrete type is known); it never
 //! appears on the typed access path.
+//!
+//! # Feedback across cycles: `Prev(slot)`
+//!
+//! An iterative algorithm (a solver, a controller, a simulation step) reads its
+//! state, computes, and mutates that same state for the *next* `compute()`. With
+//! plain `Input`/`Output` that is a cycle: the reader depends on the writer and
+//! the writer on the reader. [`Prev`] declares a **previous-epoch read**: the
+//! stage observes the slot's value from the start of this cycle, and is ordered
+//! **before** the slot's writer (a write-after-read edge, `reader -> writer`)
+//! instead of after it. Each `compute()` is still a DAG; the feedback loop is
+//! closed by the state persisting between calls.
+//!
+//! Dirtiness follows the ordering: a slot with `Prev` readers is reset at its
+//! writer's scheduled position (before the writer's skip check, whether or not
+//! the writer body runs) rather than at the end of the cycle, so the write made
+//! in cycle N is still visible as dirty to its `Prev` readers in cycle N+1 — a
+//! [`Graph::stage_skip_when_clean`] reader wakes exactly when the state changed.
 #![warn(missing_docs)]
 
 use std::cmp::Reverse;
@@ -87,13 +104,15 @@ struct DataNode {
     role: Role,
     /// Stage that writes this node, assigned during `build()`.
     writer: Option<usize>,
+    /// Read through [`Prev`] by some stage; reset at the writer's position, not at end of cycle.
+    prev_read: bool,
     name: String,
 }
 
 impl DataNode {
-    /// Nodes whose per-cycle dirty state the pipeline clears after `compute()`.
+    /// Nodes whose per-cycle dirty state the pipeline clears at the end of `compute()`.
     fn is_reset(&self) -> bool {
-        self.role == Role::External || self.writer.is_some()
+        self.role == Role::External || (self.writer.is_some() && !self.prev_read)
     }
     /// Nodes a reader may depend on without a stage producer.
     fn is_caller_fed(&self) -> bool {
@@ -165,10 +184,22 @@ impl Store {
 /// Access kind of a port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
-    /// The stage reads the node (`&T`).
+    /// The stage reads the node (`&T`) as produced **this** cycle: ordered after
+    /// the node's writer.
     Input,
     /// The stage writes the node (`&mut T`).
     Output,
+    /// The stage reads the node (`&T`) as it was at the **start** of this cycle:
+    /// ordered before the node's writer (see [`Prev`]).
+    Prev,
+}
+
+impl Access {
+    /// Whether the port hands the stage a shared `&T` ([`Access::Input`] or
+    /// [`Access::Prev`]).
+    fn is_read(self) -> bool {
+        matches!(self, Access::Input | Access::Prev)
+    }
 }
 
 /// Declares that a stage takes the slot as an **input**; yields `&T` to the
@@ -177,11 +208,18 @@ pub struct Input<T>(pub Slot<T>);
 /// Declares that a stage produces the slot as an **output**; yields `&mut T` to
 /// the stage body.
 pub struct Output<T>(pub Slot<T>);
+/// Declares a **previous-epoch read**: yields `&T` to the stage body, holding the
+/// slot's value from the start of this `compute()` — i.e. what the slot's writer
+/// produced in the *previous* cycle (or the caller seeded). The stage is ordered
+/// **before** the slot's writer, which is what lets a feedback loop
+/// (`state[n] -> step -> state[n+1]`) be expressed without a cycle. The slot
+/// must have a writer in the graph ([`GraphError::PrevWithoutWriter`]).
+pub struct Prev<T>(pub Slot<T>);
 
-/// A single declared port. Implemented for [`Input`] and [`Output`].
+/// A single declared port. Implemented for [`Input`], [`Output`] and [`Prev`].
 pub trait Port {
-    /// The reference handed to the stage body: `&T` for [`Input`], `&mut T` for
-    /// [`Output`].
+    /// The reference handed to the stage body: `&T` for [`Input`] / [`Prev`],
+    /// `&mut T` for [`Output`].
     type Ref<'a>;
     /// Id of the node this port addresses.
     fn id(&self) -> u32;
@@ -217,6 +255,19 @@ impl<T: 'static> Port for Output<T> {
     }
     unsafe fn fetch<'a>(&self, store: &'a Store) -> &'a mut T {
         unsafe { store.get_mut::<T>(self.0.id) }
+    }
+}
+
+impl<T: 'static> Port for Prev<T> {
+    type Ref<'a> = &'a T;
+    fn id(&self) -> u32 {
+        self.0.id
+    }
+    fn access(&self) -> Access {
+        Access::Prev
+    }
+    unsafe fn fetch<'a>(&self, store: &'a Store) -> &'a T {
+        unsafe { store.get::<T>(self.0.id) }
     }
 }
 
@@ -336,7 +387,22 @@ pub enum GraphError {
         /// A stage that reads it.
         reader: String,
     },
+    /// A node is read through [`Prev`] but no stage writes it. A previous-epoch
+    /// read is defined relative to the writer that advances the slot each cycle;
+    /// without one it has no meaning (use a plain [`Input`] for external/arg
+    /// slots).
+    PrevWithoutWriter {
+        /// Name of the unwritten node.
+        slot: String,
+        /// The stage that `Prev`-reads it.
+        reader: String,
+    },
     /// The stage graph contains a cycle (no valid topological order).
+    ///
+    /// With [`Prev`] in play this also covers a stage that must run both
+    /// before a writer (through a `Prev` read) and after it (through another
+    /// path): that stage is asking for two epochs of the same slot in one
+    /// cycle, which is contradictory rather than a false positive.
     Cycle,
 }
 
@@ -358,6 +424,10 @@ impl std::fmt::Display for GraphError {
                 f,
                 "slot '{slot}' is read by '{reader}' but produced by no stage and not declared external"
             ),
+            GraphError::PrevWithoutWriter { slot, reader } => write!(
+                f,
+                "slot '{slot}' is read as previous-epoch (Prev) by '{reader}' but written by no stage"
+            ),
             GraphError::Cycle => write!(f, "the stage graph contains a cycle"),
         }
     }
@@ -378,6 +448,8 @@ struct StageDef {
     /// If set, the engine may skip this stage in cycles where none of its
     /// declared inputs changed (see [`Graph::stage_skip_when_clean`]).
     skip_when_clean: bool,
+    /// Written nodes with [`Prev`] readers: reset at this stage's position, before its skip check.
+    pre_reset: Vec<u32>,
 }
 
 /// Runtime builder for a pipeline graph.
@@ -425,6 +497,7 @@ impl Graph {
             is_updated: updated_glue::<T>,
             role: Role::Internal,
             writer: None,
+            prev_read: false,
             name: name.to_string(),
         });
         Slot {
@@ -447,6 +520,7 @@ impl Graph {
             is_updated: never_updated,
             role: Role::Arg,
             writer: None,
+            prev_read: false,
             name: name.to_string(),
         });
         Slot {
@@ -467,7 +541,7 @@ impl Graph {
         unsafe { *self.store.get_mut::<T>(slot.id) = value };
     }
 
-    /// Register a stage. `ports` is a tuple of `Input`/`Output`; `body` is a
+    /// Register a stage. `ports` is a tuple of `Input`/`Output`/`Prev`; `body` is a
     /// closure or free function taking the matching references as **separate
     /// arguments** (like a static `#[stage]`), chosen at runtime. The stage runs
     /// every `compute()`.
@@ -480,7 +554,7 @@ impl Graph {
     }
 
     /// Register a stage the engine **may skip** in any cycle where none of its
-    /// declared `Input` slots changed (`is_updated()`). The body must be a
+    /// declared `Input`/`Prev` slots changed (`is_updated()`). The body must be a
     /// **pure function of its declared inputs** (run-gated `#[state]`-style
     /// captures are fine): when skipped it does not run and its outputs are not
     /// written, so "nothing changed" stays clean and the skip propagates to
@@ -507,6 +581,7 @@ impl Graph {
             ports: meta,
             runner,
             skip_when_clean,
+            pre_reset: Vec::new(),
         });
     }
 
@@ -540,36 +615,63 @@ impl Graph {
             }
         }
 
-        // (3) missing-producer.
+        // (3) missing-producer; a `Prev` read requires a stage writer.
         for st in &self.stages {
             for &(id, acc) in &st.ports {
-                if acc == Access::Input {
-                    let node = &self.store.nodes[id as usize];
-                    if node.writer.is_none() && !node.is_caller_fed() {
+                let node = &self.store.nodes[id as usize];
+                match acc {
+                    Access::Input if node.writer.is_none() && !node.is_caller_fed() => {
                         return Err(GraphError::MissingProducer {
                             slot: node.name.clone(),
                             reader: st.name.clone(),
                         });
                     }
+                    Access::Prev if node.writer.is_none() => {
+                        return Err(GraphError::PrevWithoutWriter {
+                            slot: node.name.clone(),
+                            reader: st.name.clone(),
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
 
-        // (4) topological sort (writer -> reader edges), deterministic by index.
+        // (4) topological sort, deterministic by index.
+        // Input: writer -> reader (RAW). Prev: reader -> writer (WAR).
         let mut indeg = vec![0usize; n];
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut edges = HashSet::new();
-        for (six, st) in self.stages.iter().enumerate() {
-            for &(id, acc) in &st.ports {
-                if acc == Access::Input
-                    && let Some(w) = self.store.nodes[id as usize].writer
-                    && w != six
-                    && edges.insert((w, six))
-                {
-                    adj[w].push(six);
-                    indeg[six] += 1;
+        for six in 0..n {
+            for k in 0..self.stages[six].ports.len() {
+                let (id, acc) = self.stages[six].ports[k];
+                let Some(w) = self.store.nodes[id as usize].writer else {
+                    continue;
+                };
+                let (from, to) = match acc {
+                    Access::Input => (w, six),
+                    Access::Prev => {
+                        self.store.nodes[id as usize].prev_read = true;
+                        (six, w)
+                    }
+                    Access::Output => continue,
+                };
+                if from != to && edges.insert((from, to)) {
+                    adj[from].push(to);
+                    indeg[to] += 1;
                 }
             }
+        }
+        for six in 0..n {
+            let pre_reset: Vec<u32> = self.stages[six]
+                .ports
+                .iter()
+                .filter(|&&(id, acc)| {
+                    acc == Access::Output && self.store.nodes[id as usize].prev_read
+                })
+                .map(|&(id, _)| id)
+                .collect();
+            self.stages[six].pre_reset = pre_reset;
         }
         let mut heap: BinaryHeap<Reverse<usize>> =
             (0..n).filter(|&i| indeg[i] == 0).map(Reverse).collect();
@@ -647,6 +749,12 @@ impl Pipeline {
     /// A stage registered via [`Graph::stage_skip_when_clean`] is skipped in any
     /// cycle where none of its declared inputs changed; a skipped stage doesn't
     /// run and doesn't write, so the "unchanged" status propagates to dependents.
+    ///
+    /// A slot with [`Prev`] readers is the exception to the end-of-cycle reset:
+    /// it is reset when execution reaches its writer's position (before that
+    /// writer's skip check), so the dirtiness it acquired this cycle carries
+    /// into the next cycle for its `Prev` readers. A `Break` before the writer's
+    /// position leaves it dirty, so those readers run again next cycle.
     pub fn compute(&mut self) -> Result<(), Error> {
         // Monomorphize two flavors: the stats path records counters + timing,
         // the default path does neither (no counter writes, no clock reads).
@@ -660,6 +768,12 @@ impl Pipeline {
     fn run<const STATS: bool>(&mut self) -> Result<(), Error> {
         for i in 0..self.order.len() {
             let ix = self.order[i];
+            // Before the skip check, so a skipped writer still clears last cycle's dirtiness.
+            for &id in &self.stages[ix].pre_reset {
+                let node = &self.store.nodes[id as usize];
+                // SAFETY: node holds `T`; reset glue matches that `T`.
+                unsafe { (node.reset)(node.ptr)? };
+            }
             // The skip decision is unconditional behaviour; only the recording
             // is gated by STATS (compiled away when false).
             if self.stages[ix].skip_when_clean && !self.stage_inputs_dirty(ix) {
@@ -691,10 +805,10 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Whether any of stage `six`'s declared inputs changed this cycle.
+    /// Whether any of stage `six`'s declared inputs (`Input` or `Prev`) changed.
     fn stage_inputs_dirty(&self, six: usize) -> bool {
         self.stages[six].ports.iter().any(|&(id, acc)| {
-            acc == Access::Input && {
+            acc.is_read() && {
                 let node = &self.store.nodes[id as usize];
                 // SAFETY: node holds `T`; is_updated glue matches that `T`.
                 unsafe { (node.is_updated)(node.ptr) }
@@ -773,6 +887,10 @@ impl Pipeline {
                     Access::Output => {
                         s.push_str(&format!("  \"{}\" -> \"{}\";\n", st.name, node.name))
                     }
+                    Access::Prev => s.push_str(&format!(
+                        "  \"{}\" -> \"{}\" [style=dashed, label=\"prev\"];\n",
+                        node.name, st.name
+                    )),
                 }
             }
         }
@@ -819,14 +937,9 @@ impl Pipeline {
             for &(id, acc) in &st.ports {
                 let slot_id = slot_diagram_id(id as usize);
                 match acc {
-                    Access::Input => edges.push(Edge {
-                        from: slot_id,
-                        to: stage_id.clone(),
-                    }),
-                    Access::Output => edges.push(Edge {
-                        from: stage_id.clone(),
-                        to: slot_id,
-                    }),
+                    Access::Input => edges.push(Edge::data(slot_id, stage_id.clone())),
+                    Access::Output => edges.push(Edge::data(stage_id.clone(), slot_id)),
+                    Access::Prev => edges.push(Edge::prev(slot_id, stage_id.clone())),
                 }
             }
         }

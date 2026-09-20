@@ -164,6 +164,10 @@
         var indeg = {}, adj = {}, level = {};
         nodesArr.forEach(function (n) { indeg[n.id] = 0; adj[n.id] = []; level[n.id] = 0; });
         edgesArr.forEach(function (e) {
+            // A previous-epoch read closes a logical feedback loop; it must
+            // not constrain layering or the cycle would leave every node on
+            // it stuck at level 0.
+            if (e.kind === 'prev') { return; }
             if (adj[e.from] !== undefined && indeg[e.to] !== undefined) {
                 adj[e.from].push(e.to);
                 indeg[e.to] += 1;
@@ -181,6 +185,16 @@
         }
         nodesArr.forEach(function (n) { n.level = level[n.id]; });
     })();
+
+    // Previous-epoch reads render dashed and labelled so the feedback is
+    // visible while the solid edges still read as the per-cycle DAG.
+    edgesArr.forEach(function (e) {
+        if (e.kind === 'prev') {
+            e.dashes = true;
+            e.label = 'prev';
+            e.font = { align: 'top', size: 11, color: '#666666' };
+        }
+    });
 
     var nodes = new vis.DataSet(nodesArr);
     var edges = new vis.DataSet(edgesArr);

@@ -65,7 +65,7 @@ no second dependency required.
   the bare `stats` flag opts into per-stage stats (below).
 - `#[stage]` — marks a function as a stage; `#[stage(skip_when_clean)]` opts it
   into demand-driven scheduling (below). Parameter attributes: `#[rename = "field"]`,
-  `#[skip_reset]`, `#[unused]`, `#[state]`.
+  `#[skip_reset]`, `#[unused]`, `#[state]`, `#[prev]` (feedback, below).
 
 ### Parameter kinds
 
@@ -81,7 +81,8 @@ A stage parameter is one **base kind** (where its storage lives and who fills it
 
 …optionally tweaked by a **modifier**: `#[rename]` (bind to a different field
 name), `#[skip_reset]` (a slot that persists instead of resetting), `#[unused]`
-(keep a parameter that's deliberately disconnected from the graph).
+(keep a parameter that's deliberately disconnected from the graph), `#[prev]`
+(read the slot as it was at the start of the cycle — see *Feedback across cycles*).
 
 **Field visibility.** Stage outputs and `external` inputs are `pub` (callers read
 results and feed inputs). `args` and `#[state]` are pipeline-internal, so they're
@@ -133,6 +134,55 @@ pure function of its declared inputs.
 pub fn refine(cfg: &Config, src: &Vector<u32>, dst: &mut Vector<u32>) { /* recompute dst from src */ }
 ```
 
+### Feedback across cycles: `#[prev]`
+
+An iterative algorithm reads its state, computes, and mutates that same state for
+the *next* `compute()`:
+
+```rust
+#[stage] pub fn search(residual: &Residual, path: &mut Value<Path>) { /* … */ }
+#[stage] pub fn augment(path: &Value<Path>, residual: &mut Residual) { /* … */ }
+```
+
+With plain reads this is a cycle (`search` after `augment` via `residual`,
+`augment` after `search` via `path`) and the macro rejects it. Mark the read
+`#[prev]` and it becomes a **previous-epoch read**: the stage sees the value from
+the start of this cycle and is ordered **before** the slot's writer instead of
+after it (a write-after-read edge, `reader -> writer`).
+
+```rust
+#[stage] pub fn search(#[prev] residual: &Residual, path: &mut Value<Path>) { /* … */ }
+```
+
+Each `compute()` is one iteration and still a DAG; the loop is closed by the
+state persisting between calls. Drive it from the caller:
+
+```rust
+while solver.compute()?.is_continue() {}
+```
+
+Rules and behaviour:
+
+- `#[prev]` goes on a `&T` slot read whose slot has a stage writer. It is an error
+  on `&mut`, on `#[state]`, `args`, `context`, or `external` parameters, combined
+  with `#[unused]`, or on a slot the same stage writes.
+- A slot may have both `#[prev]` readers (run before the writer) and ordinary
+  readers (run after it) in one cycle. A stage that needs both orderings at once
+  is a real cycle and is rejected — split the value.
+- **Dirtiness follows the ordering.** A slot with `#[prev]` readers is reset at
+  its writer's position in the schedule (before the writer's `skip_when_clean`
+  check, whether or not the writer body runs) instead of at the end of the cycle.
+  So a write in cycle N is still dirty for its `#[prev]` readers in cycle N+1, and
+  a `#[stage(skip_when_clean)]` reader wakes exactly when the state changed. A
+  `Break` before the writer's position leaves the slot dirty (readers run again
+  next cycle). `#[skip_reset]` on the writer's parameter suppresses this reset
+  too. The public `reset_all()` still clears every output, `#[prev]` slots included.
+- Seed the initial state before the first `compute()` (e.g. `p.residual.set(...)`
+  for a `Value`); reading an unseeded `Value` is the usual `UninitialisedValue`.
+- Diagrams draw a `#[prev]` read as a dashed edge labelled `prev`.
+
+Design notes: [`docs/previous-epoch-reads-rfc.md`](../docs/previous-epoch-reads-rfc.md).
+
 Add the `stats` flag to measure it — `#[pipeline(name = "P", stats)]` generates
 `collect_stats(bool)` (off by default), `stats() -> &[StageStats]`
 (`{ name, ran, skipped, time }`), `reset_stats()`, and `stats_age()`, so you can
@@ -160,7 +210,7 @@ Part of the **pipeline** family — a shared value layer with two front-ends:
 |---|---|
 | [`pipeline-core`] | the value layer (`Value`/`Vector`/`Buckets` + `Reset`), imported as `pipeline` |
 | [`pipeline-dsl`] | **static** front-end: derive the graph at compile time with `#[pipeline]`/`#[stage]` |
-| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`) |
+| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`/`Prev`) |
 
 Need the graph wired **at runtime** (stages/implementations chosen dynamically)?
 See [`pipeline-graph`].

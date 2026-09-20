@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Previous-epoch reads** (feedback across `compute()` calls), a shared graph
+  semantic in both front-ends. An iterative algorithm that reads its state and
+  mutates it for the next cycle no longer has to be expressed as a cycle:
+  - `pipeline-dsl`: `#[prev]` parameter attribute on a `&T` slot read. The read
+    is ordered **before** the slot's writer (a write-after-read edge) instead of
+    after it, and observes the value from the start of the cycle. Compile errors
+    for `#[prev]` on `&mut`, `#[state]`, `args`, `context`, `external`, with
+    `#[unused]`, or on a slot the same stage writes.
+  - `pipeline-graph`: `Prev(slot)` port (`Access::Prev`), same ordering rule;
+    `GraphError::PrevWithoutWriter` for a `Prev` read of an unwritten slot.
+  - Dirtiness follows the ordering: a slot with previous-epoch readers is reset
+    at its writer's scheduled position (before the writer's skip check, even if
+    the writer is skipped) and excluded from the end-of-cycle reset, so a write in
+    cycle N stays dirty for its previous-epoch readers in cycle N+1 and
+    `skip_when_clean` readers wake exactly when the state changed. A `Break`
+    before the writer's position leaves the slot dirty. `#[skip_reset]` also
+    suppresses the pre-writer reset.
+  - `pipeline-dsl`: the generated `compute()` and `reset_on_break` now use an
+    internal per-cycle reset that skips `#[prev]` slots; the public `reset_all()`
+    keeps clearing every output.
+  - `pipeline-diagram`: `Edge` gains `kind: EdgeKind` (`Data` / `Prev`) with
+    `Edge::data` / `Edge::prev` constructors; `graph_json` emits
+    `"kind": "prev"` for previous-epoch edges, and the HTML template renders them
+    dashed with a `prev` label and keeps them out of layer assignment. The
+    macro's PlantUML output uses a dashed `..>` arrow; the runtime `dot()` uses
+    `style=dashed, label="prev"`.
+  - Design: `docs/previous-epoch-reads-rfc.md`.
+
+### Changed
+
+- Public enums `pipeline_graph::Access` and `pipeline_graph::GraphError` gain a
+  variant, and `pipeline_diagram::Edge` gains a field — exhaustive matches and
+  struct literals on those types need updating. Behaviour of existing pipelines
+  (no `#[prev]` / `Prev`) is unchanged.
+
 ## [0.8.2] - 2026-08-28
 
 ### Fixed

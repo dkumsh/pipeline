@@ -18,7 +18,10 @@
 //!     { "id": "score",   "label": "score",  "group": "stage",    "full_label": "Stage: score" },
 //!     { "id": "$leaves", "label": "leaves", "group": "variable" }
 //!   ],
-//!   "edges": [ { "from": "$leaves", "to": "score" } ]
+//!   "edges": [
+//!     { "from": "$leaves", "to": "score" },
+//!     { "from": "$state",  "to": "score", "kind": "prev" }
+//!   ]
 //! }
 //! ```
 //!
@@ -30,6 +33,11 @@
 //!   styling. `full_label` — optional; shown in the details panel on click
 //!   (falls back to `label`).
 //! - `edges[].from` / `to` — node ids (arrowheads are applied by the template).
+//!   `kind` — optional; `"prev"` marks a **previous-epoch read** (the reader
+//!   observes the value from before this cycle's writer). Rendered dashed with a
+//!   `prev` label and excluded from layer assignment, so the logical feedback
+//!   loop shows without folding the layout. Absent means an ordinary same-cycle
+//!   dataflow edge.
 //!
 //! Unknown fields are ignored, so a producer may add more without breaking an
 //! older renderer.
@@ -71,12 +79,46 @@ pub struct Node {
     pub full_label: Option<String>,
 }
 
+/// Edge kind, serialized as the optional `kind` field (omitted for
+/// [`EdgeKind::Data`], `"prev"` for [`EdgeKind::Prev`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EdgeKind {
+    /// An ordinary same-cycle dataflow edge (writer → slot, or slot → reader).
+    #[default]
+    Data,
+    /// A previous-epoch read: the reader observes the slot's value from before
+    /// this cycle's writer runs (a write-after-read ordering edge).
+    Prev,
+}
+
 /// A directed edge between node ids — input to the optional [`graph_json`] helper.
 pub struct Edge {
     /// Source node id.
     pub from: String,
     /// Destination node id.
     pub to: String,
+    /// Edge kind (see [`EdgeKind`]).
+    pub kind: EdgeKind,
+}
+
+impl Edge {
+    /// An ordinary dataflow edge.
+    pub fn data(from: impl Into<String>, to: impl Into<String>) -> Self {
+        Edge {
+            from: from.into(),
+            to: to.into(),
+            kind: EdgeKind::Data,
+        }
+    }
+
+    /// A previous-epoch read edge (slot → reader).
+    pub fn prev(from: impl Into<String>, to: impl Into<String>) -> Self {
+        Edge {
+            from: from.into(),
+            to: to.into(),
+            kind: EdgeKind::Prev,
+        }
+    }
 }
 
 /// Optional convenience: assemble a graph JSON (the shape [`render_html`] expects)
@@ -107,7 +149,15 @@ pub fn graph_json(
         .collect();
     let edges: Vec<Value> = edges
         .iter()
-        .map(|e| json!({ "from": e.from, "to": e.to }))
+        .map(|e| {
+            let mut m = Map::new();
+            m.insert("from".into(), json!(e.from));
+            m.insert("to".into(), json!(e.to));
+            if e.kind == EdgeKind::Prev {
+                m.insert("kind".into(), json!("prev"));
+            }
+            Value::Object(m)
+        })
         .collect();
     let mut root = Map::new();
     root.insert("pipeline_name".into(), json!(pipeline_name));
@@ -195,6 +245,28 @@ mod tests {
     fn generated_at_shows_in_footer() {
         let html = render_html(SPEC).unwrap();
         assert!(html.contains("Generated 2026-06-06 14:30:00"));
+    }
+
+    #[test]
+    fn graph_json_marks_prev_edges_only() {
+        let json = graph_json(
+            "P",
+            &[],
+            &[Edge::data("$x", "s"), Edge::prev("$y", "s")],
+            None,
+        );
+        assert!(json.contains(r#"{"from":"$x","to":"s"}"#), "{json}");
+        assert!(
+            json.contains(r#"{"from":"$y","kind":"prev","to":"s"}"#),
+            "{json}"
+        );
+    }
+
+    /// The template must read the documented `kind` field to style prev edges.
+    #[test]
+    fn template_styles_prev_edges() {
+        assert!(TEMPLATE.contains("e.kind === 'prev'"));
+        assert!(TEMPLATE.contains("e.dashes = true"));
     }
 
     #[test]

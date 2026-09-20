@@ -44,7 +44,7 @@ Part of the **pipeline** family — a shared value layer with two front-ends:
 |---|---|
 | [`pipeline-core`] | the value layer (`Value`/`Vector`/`Buckets` + `Reset`), imported as `pipeline` |
 | [`pipeline-dsl`] | **static** front-end: derive the graph at compile time with `#[pipeline]`/`#[stage]` |
-| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`) |
+| [`pipeline-graph`] | **dynamic** front-end: wire the graph at runtime (`Graph`, `Input`/`Output`/`Prev`) |
 
 Fixed pipeline known at compile time → [`pipeline-dsl`]. Wiring decided at
 runtime → [`pipeline-graph`].

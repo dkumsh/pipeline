@@ -52,9 +52,15 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Collect unique parameters from all stages, excluding any context parameters
     let (fields, field_names, pipeline_vars) = collect_fields(&stages, &attr_args.context_names);
 
+    // Determine error type: user-specified or default to pipeline::Error
+    let error_ty = attr_args
+        .error_ty
+        .clone()
+        .unwrap_or_else(|| parse_quote!(#main_crate_ident::Error));
+
     // Perform Dependency Analysis and Topological Sort
     // Pass constructor_args into generate_compute_calls so it can detect missing inputs.
-    let compute_calls = match generate_compute_calls(
+    let (compute_calls, prev_slots) = match generate_compute_calls(
         &stages,
         context_names,
         &mod_ident,
@@ -63,6 +69,8 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
         attr_args.break_ty.as_ref(),
         attr_args.reset_on_break,
         attr_args.stats,
+        &error_ty,
+        &main_crate_ident,
     ) {
         Ok(calls) => calls,
         Err(e) => return e.to_compile_error().into(),
@@ -77,12 +85,6 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
     for name in &attr_args.external_names {
         output_vars.insert(name.to_string());
     }
-
-    // Determine error type: user-specified or default to pipeline::Error
-    let error_ty = attr_args
-        .error_ty
-        .clone()
-        .unwrap_or_else(|| parse_quote!(#main_crate_ident::Error));
 
     // Generate the PUML Diagram Content
     let puml_content = generate_puml(&stages, context_names);
@@ -125,6 +127,7 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
         &html_diagram,
         &context_params,
         &output_vars,
+        &prev_slots,
         &error_ty,
         attr_args.break_ty.as_ref(),
         &main_crate_ident,
@@ -598,6 +601,7 @@ fn generate_impl(
     html_diagram: &str, // pre-rendered HTML page
     context_params: &[(Ident, Type)],
     output_vars: &HashSet<String>,
+    prev_slots: &HashSet<String>,
     error_ty: &Type,
     break_ty: Option<&Type>,
     main_crate_ident: &Ident,
@@ -765,21 +769,25 @@ fn generate_impl(
         quote! {}
     };
 
-    // Generate clear calls only for fields that are outputs (written by some stage)
-    let reset_calls: Vec<_> = fields
-        .iter()
-        .filter_map(|(ident, _)| {
-            let name = ident.to_string();
-            if output_vars.contains(&name) {
-                Some(quote! {
+    // `reset_all` clears every output; the per-cycle reset skips `#[prev]`-read
+    // slots, which are reset at their writer's position instead.
+    let reset_for = |skip: &HashSet<String>| -> Vec<proc_macro2::TokenStream> {
+        fields
+            .iter()
+            .filter(|(ident, _)| {
+                let name = ident.to_string();
+                output_vars.contains(&name) && !skip.contains(&name)
+            })
+            .map(|(ident, _)| {
+                quote! {
                     #main_crate_ident::Reset::reset(&mut self.#ident)
                         .map_err(|e| -> #error_ty { e.into() })?;
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
+                }
+            })
+            .collect()
+    };
+    let reset_calls = reset_for(&HashSet::new());
+    let cycle_reset_calls = reset_for(prev_slots);
 
     // Convert PUML to literal
     let puml_literal = LitStr::new(puml_content, proc_macro2::Span::call_site());
@@ -807,13 +815,18 @@ fn generate_impl(
                 /// Executes all stages in topological order, with early-exit support.
                 pub fn compute(#compute_params) -> Result<::std::ops::ControlFlow<#bt>, #error_ty> {
                     #(#compute_calls)*
-                    self.reset_all()?;
+                    self.reset_cycle()?;
                     Ok(::std::ops::ControlFlow::Continue(()))
                 }
 
-                /// Clear the update flags on all mutated fields.
+                /// Clear the update flags on all mutated fields, including `#[prev]`-read slots.
                 pub fn reset_all(&mut self) -> Result<(), #error_ty> {
                     #(#reset_calls)*
+                    Ok(())
+                }
+
+                fn reset_cycle(&mut self) -> Result<(), #error_ty> {
+                    #(#cycle_reset_calls)*
                     Ok(())
                 }
 
@@ -847,13 +860,18 @@ fn generate_impl(
                 /// Executes all stages in topological order.
                 pub fn compute(#compute_params) -> Result<(), #error_ty> {
                     #(#compute_calls)*
-                    self.reset_all()?;
+                    self.reset_cycle()?;
                     Ok(())
                 }
 
-                /// Clear the update flags on all mutated fields.
+                /// Clear the update flags on all mutated fields, including `#[prev]`-read slots.
                 pub fn reset_all(&mut self) -> Result<(), #error_ty> {
                     #(#reset_calls)*
+                    Ok(())
+                }
+
+                fn reset_cycle(&mut self) -> Result<(), #error_ty> {
+                    #(#cycle_reset_calls)*
                     Ok(())
                 }
 
@@ -923,7 +941,9 @@ fn generate_compute_calls(
     break_ty: Option<&Type>,
     reset_on_break: bool,
     stats: bool,
-) -> syn::Result<Vec<proc_macro2::TokenStream>> {
+    error_ty: &Type,
+    main_crate_ident: &Ident,
+) -> syn::Result<(Vec<proc_macro2::TokenStream>, HashSet<String>)> {
     // Stage name -> its index into `__stage_stats` (module/registration order),
     // matching the init order built in `generate_impl`.
     let stage_index: HashMap<String, usize> = stages
@@ -950,12 +970,44 @@ fn generate_compute_calls(
     for stage in stages {
         let mut input_vars = HashSet::new();
         let mut output_vars = HashSet::new();
+        let mut prev_vars = HashSet::new();
 
         for input in &stage.sig.inputs {
             if let FnArg::Typed(PatType { attrs, pat, ty, .. }) = input
                 && let syn::Pat::Ident(pat_ident) = &**pat
             {
                 let target_ident = normalized_target_ident(attrs, &pat_ident.ident);
+                let is_prev = has_prev_attr(attrs);
+                if is_prev {
+                    let is_shared_ref = matches!(
+                        &**ty,
+                        Type::Reference(syn::TypeReference {
+                            mutability: None,
+                            ..
+                        })
+                    );
+                    let bad = if !is_shared_ref {
+                        Some("must be a `&T` read")
+                    } else if has_state_attr(attrs) {
+                        Some("cannot be `#[state]` (state is off-graph)")
+                    } else if has_unused_attr(attrs) {
+                        Some("cannot be `#[unused]`")
+                    } else if context_names.contains(&target_ident) {
+                        Some("cannot be a context parameter")
+                    } else if constructor_args.contains(&target_ident) {
+                        Some("cannot be a constructor arg")
+                    } else if external_inputs.contains(&target_ident.to_string()) {
+                        Some("cannot be an `external` input (no stage writer)")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = bad {
+                        return Err(syn::Error::new(
+                            input.span(),
+                            format!("#[prev] parameter '{target_ident}' {why}"),
+                        ));
+                    }
+                }
                 // Skip any context parameter
                 if context_names.contains(&target_ident) {
                     continue;
@@ -965,6 +1017,9 @@ fn generate_compute_calls(
                 let target_ident = normalized_target_ident(attrs, &pat_ident.ident);
                 let var_name = target_ident.to_string();
                 let is_unused = has_unused_attr(attrs);
+                if is_prev {
+                    prev_vars.insert(var_name.clone());
+                }
 
                 // `#[state]`: private, persistent, plain-`T` scratch owned by the
                 // pipeline and mutated by exactly one stage. It is *not* a dataflow
@@ -1022,7 +1077,9 @@ fn generate_compute_calls(
                             }
                         } else {
                             // Immutable reference — variable is read
-                            input_vars.insert(var_name.clone());
+                            if !is_prev {
+                                input_vars.insert(var_name.clone());
+                            }
                             read_spans.entry(var_name.clone()).or_insert(input.span());
                             if is_unused {
                                 input_unused.insert(var_name.clone());
@@ -1038,12 +1095,23 @@ fn generate_compute_calls(
             }
         }
 
+        if let Some(v) = prev_vars.intersection(&output_vars).next() {
+            return Err(syn::Error::new(
+                stage.sig.ident.span(),
+                format!(
+                    "stage '{}' both writes '{v}' and reads it as #[prev]",
+                    stage.sig.ident
+                ),
+            ));
+        }
+
         stage_infos.insert(
             stage.sig.ident.clone(),
             StageInfo {
                 name: stage.sig.ident.clone(),
                 inputs: input_vars,
                 outputs: output_vars,
+                prev_inputs: prev_vars,
                 dependencies: HashSet::new(),
             },
         );
@@ -1139,7 +1207,9 @@ fn generate_compute_calls(
         }
     }
 
-    // Build dependencies between stages
+    // Build dependencies between stages: writer -> reader for reads,
+    // reader -> writer for #[prev] reads.
+    let mut war_edges: Vec<(Ident, Ident)> = Vec::new();
     for stage_info in stage_infos.values_mut() {
         for input_var in &stage_info.inputs {
             if let Some(writer_func) = var_writers.get(input_var)
@@ -1148,7 +1218,24 @@ fn generate_compute_calls(
                 stage_info.dependencies.insert(writer_func.clone());
             }
         }
+        for prev_var in &stage_info.prev_inputs {
+            let writer = var_writers
+                .get(prev_var)
+                .expect("missing-producer check ran; #[prev] rejects external/args/context");
+            war_edges.push((writer.clone(), stage_info.name.clone()));
+        }
     }
+    for (writer, reader) in war_edges {
+        stage_infos
+            .get_mut(&writer)
+            .expect("writer is a stage")
+            .dependencies
+            .insert(reader);
+    }
+    let prev_slots: HashSet<String> = stage_infos
+        .values()
+        .flat_map(|s| s.prev_inputs.iter().cloned())
+        .collect();
 
     // Perform topological sort
     let order_map: HashMap<Ident, usize> = stages
@@ -1161,7 +1248,7 @@ fn generate_compute_calls(
     // Report unused outputs: variables written but never read by any stage
     let all_reads: std::collections::HashSet<String> = stage_infos
         .values()
-        .flat_map(|s| s.inputs.iter().cloned())
+        .flat_map(|s| s.inputs.iter().chain(&s.prev_inputs).cloned())
         .collect();
     for (var_name, writer_stage) in &var_writers {
         if !all_reads.contains(var_name)
@@ -1223,6 +1310,39 @@ fn generate_compute_calls(
             })
             .collect::<Vec<_>>();
 
+        let pre_resets: Vec<_> = stage
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|input| {
+                let FnArg::Typed(PatType { attrs, pat, ty, .. }) = input else {
+                    return None;
+                };
+                let syn::Pat::Ident(pat_ident) = &**pat else {
+                    return None;
+                };
+                let is_mut = matches!(
+                    &**ty,
+                    Type::Reference(syn::TypeReference {
+                        mutability: Some(_),
+                        ..
+                    })
+                );
+                let target = normalized_target_ident(attrs, &pat_ident.ident);
+                (is_mut
+                    && !context_names.contains(&target)
+                    && !has_state_attr(attrs)
+                    && !has_skip_clear_attr(attrs)
+                    && prev_slots.contains(&target.to_string()))
+                .then(|| {
+                    quote! {
+                        #main_crate_ident::Reset::reset(&mut self.#target)
+                            .map_err(|e| -> #error_ty { e.into() })?;
+                    }
+                })
+            })
+            .collect();
+
         // Build call based on return type, with optional ControlFlow handling.
         let call = match &stage.sig.output {
             syn::ReturnType::Default => {
@@ -1238,7 +1358,7 @@ fn generate_compute_calls(
                         ));
                     }
                     let break_cleanup = if reset_on_break {
-                        quote! { self.reset_all()?; }
+                        quote! { self.reset_cycle()?; }
                     } else {
                         quote! {}
                     };
@@ -1259,7 +1379,7 @@ fn generate_compute_calls(
                         ));
                     }
                     let break_cleanup = if reset_on_break {
-                        quote! { self.reset_all()?; }
+                        quote! { self.reset_cycle()?; }
                     } else {
                         quote! {}
                     };
@@ -1330,10 +1450,10 @@ fn generate_compute_calls(
             recorded
         };
 
-        compute_calls.push(wrapped);
+        compute_calls.push(quote! { #(#pre_resets)* #wrapped });
     }
 
-    Ok(compute_calls)
+    Ok((compute_calls, prev_slots))
 }
 
 /// Returns true if the provided type is a `Result<_, _>`.
@@ -1468,6 +1588,7 @@ struct StageInfo {
     inputs: HashSet<String>,
     #[allow(dead_code)]
     outputs: HashSet<String>,
+    prev_inputs: HashSet<String>,
     dependencies: HashSet<Ident>,
 }
 
@@ -1567,6 +1688,11 @@ fn generate_puml(stages: &[ItemFn], context_names: &[Ident]) -> String {
                 let is_mut = matches!(&**ty, Type::Reference(syn::TypeReference { mutability, .. }) if mutability.is_some());
                 if is_mut {
                     puml.push_str(&format!("{} --> \"{}\"\n", stage_name, puml_var_name));
+                } else if has_prev_attr(attrs) {
+                    puml.push_str(&format!(
+                        "\"{}\" ..> {} : prev\n",
+                        puml_var_name, stage_name
+                    ));
                 } else {
                     puml.push_str(&format!("\"{}\" --> {}\n", puml_var_name, stage_name));
                 }
@@ -1624,15 +1750,11 @@ fn generate_diagram_json(
 
                 let is_mut = matches!(&**ty, Type::Reference(syn::TypeReference { mutability, .. }) if mutability.is_some());
                 if is_mut {
-                    edges.push(Edge {
-                        from: stage_name.clone(),
-                        to: vis_var_name,
-                    });
+                    edges.push(Edge::data(stage_name.clone(), vis_var_name));
+                } else if has_prev_attr(attrs) {
+                    edges.push(Edge::prev(vis_var_name, stage_name.clone()));
                 } else {
-                    edges.push(Edge {
-                        from: vis_var_name,
-                        to: stage_name.clone(),
-                    });
+                    edges.push(Edge::data(vis_var_name, stage_name.clone()));
                 }
             }
         }
@@ -1655,6 +1777,7 @@ pub fn stage(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     && last != Some(&Ident::new("skip_reset", Span::call_site()))
                     && last != Some(&Ident::new("unused", Span::call_site()))
                     && last != Some(&Ident::new("state", Span::call_site()))
+                    && last != Some(&Ident::new("prev", Span::call_site()))
             });
         }
     }
@@ -1675,6 +1798,16 @@ fn has_skip_clear_attr(attrs: &[Attribute]) -> bool {
             .segments
             .last()
             .is_some_and(|seg| seg.ident == "skip_reset")
+    })
+}
+
+/// Detect `#[prev]` — a previous-epoch read, ordered before the slot's writer.
+fn has_prev_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "prev")
     })
 }
 

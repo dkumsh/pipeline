@@ -17,6 +17,7 @@ pipeline-macros = { workspace = true }
 
 [dev-dependencies]
 thiserror = { workspace = true }
+trybuild = "1.0.121"
 
 [features]
 # Enable parallel Vector access patterns (re-exports `par_update2`).

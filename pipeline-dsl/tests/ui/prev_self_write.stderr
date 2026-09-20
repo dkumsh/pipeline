@@ -1,0 +1,5 @@
+error: stage 'a' both writes 'x' and reads it as #[prev]
+ --> tests/ui/prev_self_write.rs:9:12
+  |
+9 |     pub fn a(#[prev] x: &Value<u32>, #[rename = "x"] x_out: &mut Value<u32>) {}
+  |            ^

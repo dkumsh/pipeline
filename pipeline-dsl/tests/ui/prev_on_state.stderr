@@ -1,0 +1,5 @@
+error: #[prev] parameter 'x' cannot be `#[state]` (state is off-graph)
+ --> tests/ui/prev_on_state.rs:9:14
+  |
+9 |     pub fn a(#[prev] #[state] x: &u32, #[unused] y: &mut Value<u32>) {}
+  |              ^

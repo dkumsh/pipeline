@@ -1,0 +1,5 @@
+error: #[prev] parameter 'x' cannot be an `external` input (no stage writer)
+ --> tests/ui/prev_on_external.rs:9:14
+  |
+9 |     pub fn a(#[prev] x: &Value<u32>, #[unused] y: &mut Value<u32>) {}
+  |              ^

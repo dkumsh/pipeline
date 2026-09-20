@@ -12,7 +12,7 @@ is decided**:
 |---|---|---|---|
 | **[`pipeline-core`](pipeline-core)** | `pipeline` | the value layer: `Value` / `Vector` / `Buckets` + `Reset` | always (both front-ends build on it) |
 | **[`pipeline-dsl`](pipeline-dsl)** | `pipeline_dsl` | **static** front-end — `#[pipeline]`/`#[stage]` macros derive the graph from function signatures | the graph is fixed and known at compile time |
-| **[`pipeline-graph`](pipeline-graph)** | `pipeline_graph` | **dynamic** front-end — assemble the graph at runtime (`Graph`, `Input`/`Output`) | which stages/implementations/wiring exist is decided at runtime |
+| **[`pipeline-graph`](pipeline-graph)** | `pipeline_graph` | **dynamic** front-end — assemble the graph at runtime (`Graph`, `Input`/`Output`/`Prev`) | which stages/implementations/wiring exist is decided at runtime |
 | [`pipeline-macros`](pipeline-macros) | — | internal proc-macro crate behind `pipeline-dsl` | (don't depend on directly) |
 | [`pipeline-diagram`](pipeline-diagram) | — | shared HTML diagram renderer used by both front-ends | (don't depend on directly) |
 
@@ -39,6 +39,14 @@ Both share `pipeline-core`'s dirty/validity-tracking values, so the
 readers. Opt into per-stage stats (`#[pipeline(stats)]` / `Pipeline::collect_stats`)
 to see how often each stage actually does work (run/skip counts + timing). See
 the runnable [`demand_driven`](pipeline-example/examples/demand_driven.rs) example.
+
+**Feedback across cycles (both front-ends).** An iterative algorithm — a solver,
+a controller, a simulation step — reads its state and mutates it for the *next*
+`compute()`, which plain reads see as a cycle. Mark the read `#[prev]` (static)
+or `Prev(slot)` (dynamic) and it becomes a previous-epoch read: ordered *before*
+the slot's writer, with the slot's dirtiness carried into the next cycle so
+`skip_when_clean` readers wake exactly when the state changed. Each `compute()`
+stays a DAG. See [`docs/previous-epoch-reads-rfc.md`](docs/previous-epoch-reads-rfc.md).
 
 For a real-world application shape — async I/O at the edges (subscribe → update
 inputs → recompute → publish) wrapped around the sync engine — see the

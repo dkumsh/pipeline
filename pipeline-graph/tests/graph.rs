@@ -1,5 +1,5 @@
 use pipeline::{Value, Vector};
-use pipeline_graph::{Flow, Graph, GraphError, Input, Output};
+use pipeline_graph::{Flow, Graph, GraphError, Input, Output, Prev};
 
 #[test]
 fn graph_new_uses_default_name() {
@@ -510,4 +510,440 @@ fn reset_stats_zeros_counters_and_starts_window() {
     assert_eq!(p.stats()[0].skipped, 0);
     assert_eq!(p.stats()[0].time, std::time::Duration::ZERO);
     assert!(p.stats_age().is_some());
+}
+
+// === Prev(slot): previous-epoch reads ===
+
+type Trace = Rc<std::cell::RefCell<Vec<&'static str>>>;
+fn trace() -> (Trace, Rc<dyn Fn(&'static str)>) {
+    let log: Trace = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let l = Rc::clone(&log);
+    (log, Rc::new(move |name| l.borrow_mut().push(name)))
+}
+
+#[test]
+fn prev_read_breaks_the_iterative_false_cycle() {
+    let (log, rec) = trace();
+    let mut g = Graph::named("Feedback");
+    let x = g.slot::<Value<u32>>("x");
+    let y = g.slot::<Value<u32>>("y");
+    let r = rec.clone();
+    g.stage(
+        "b_write_x",
+        (Input(y), Output(x)),
+        move |y: &Value<u32>, x: &mut Value<u32>| {
+            r("b");
+            x.set(*y.get_valid().unwrap() + 1);
+            Ok(Flow::Continue)
+        },
+    );
+    let r = rec.clone();
+    g.stage(
+        "a_read_prev_x",
+        (Prev(x), Output(y)),
+        move |x: &Value<u32>, y: &mut Value<u32>| {
+            r("a");
+            y.set(*x.get_valid().unwrap() * 10);
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().expect("Prev breaks the false cycle");
+    p.get_mut(x).set(0);
+    p.compute().unwrap();
+    p.compute().unwrap();
+    assert_eq!(*log.borrow(), vec!["a", "b", "a", "b"]);
+}
+
+#[test]
+fn prev_reader_observes_previous_epoch_state() {
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut g = Graph::named("Advance");
+    let x = g.slot::<Value<u32>>("x");
+    let y = g.slot::<Value<u32>>("y");
+    let s = Rc::clone(&seen);
+    g.stage(
+        "read",
+        (Prev(x), Output(y)),
+        move |x: &Value<u32>, y: &mut Value<u32>| {
+            let v = *x.get_valid().unwrap();
+            s.borrow_mut().push(v);
+            y.set(v);
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "step",
+        (Input(y), Output(x)),
+        |y: &Value<u32>, x: &mut Value<u32>| {
+            x.set(*y.get_valid().unwrap() + 1);
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(x).set(0);
+    for _ in 0..3 {
+        p.compute().unwrap();
+    }
+    assert_eq!(*seen.borrow(), vec![0, 1, 2]);
+    assert_eq!(p.get(x).get_valid(), Some(&3));
+}
+
+#[test]
+fn prev_and_current_readers_of_one_slot_bracket_the_writer() {
+    let (log, rec) = trace();
+    let mut g = Graph::named("Bracket");
+    let state = g.slot::<Value<u32>>("state");
+    let before = g.slot::<Value<u32>>("before");
+    let after = g.slot::<Value<u32>>("after");
+    let r = rec.clone();
+    g.stage(
+        "c_after",
+        (Input(state), Output(after)),
+        move |s: &Value<u32>, a: &mut Value<u32>| {
+            r("c");
+            a.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    let r = rec.clone();
+    g.stage(
+        "b_update",
+        (Output(state), Input(before)),
+        move |s: &mut Value<u32>, _b: &Value<u32>| {
+            r("b");
+            let v = *s.get_valid().unwrap();
+            s.set(v + 1);
+            Ok(Flow::Continue)
+        },
+    );
+    let r = rec.clone();
+    g.stage(
+        "a_before",
+        (Prev(state), Output(before)),
+        move |s: &Value<u32>, b: &mut Value<u32>| {
+            r("a");
+            b.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(10);
+    p.compute().unwrap();
+    assert_eq!(*log.borrow(), vec!["a", "b", "c"]);
+    assert_eq!(p.get(before).get_valid(), Some(&10));
+    assert_eq!(p.get(after).get_valid(), Some(&11));
+}
+
+#[test]
+fn skip_when_clean_prev_reader_wakes_on_previous_epoch_write() {
+    let runs = Rc::new(Cell::new(0u32));
+    let mut g = Graph::named("PrevSkip");
+    let trigger = g.slot::<Value<bool>>("trigger");
+    let state = g.slot::<Value<u32>>("state");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(trigger);
+    let rc = Rc::clone(&runs);
+    g.stage_skip_when_clean(
+        "observe",
+        (Prev(state), Output(out)),
+        move |s: &Value<u32>, o: &mut Value<u32>| {
+            rc.set(rc.get() + 1);
+            o.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "maybe_step",
+        (Input(trigger), Input(out), Output(state)),
+        |t: &Value<bool>, _o: &Value<u32>, s: &mut Value<u32>| {
+            if t.get_valid() == Some(&true) {
+                let v = *s.get_valid().unwrap();
+                s.set(v + 1);
+            }
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(0);
+
+    p.get_mut(trigger).set(true);
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 1);
+    assert!(
+        p.get(state).is_updated(),
+        "write in cycle 1 must stay dirty for cycle 2"
+    );
+
+    p.get_mut(trigger).set(false);
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 2);
+    assert_eq!(p.get(out).get_valid(), Some(&1));
+    assert!(
+        !p.get(state).is_updated(),
+        "reset at writer position, no new write"
+    );
+
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 2);
+
+    p.get_mut(trigger).set(true);
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 2);
+    p.get_mut(trigger).set(false);
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 3);
+    assert_eq!(p.get(out).get_valid(), Some(&2));
+}
+
+#[test]
+fn skipped_writer_still_resets_at_its_position() {
+    let reader_runs = Rc::new(Cell::new(0u32));
+    let mut g = Graph::named("SkippedWriter");
+    let input = g.slot::<Value<u32>>("input");
+    let state = g.slot::<Value<u32>>("state");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(input);
+    let rc = Rc::clone(&reader_runs);
+    g.stage_skip_when_clean(
+        "observe",
+        (Prev(state), Output(out)),
+        move |s: &Value<u32>, o: &mut Value<u32>| {
+            rc.set(rc.get() + 1);
+            o.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage_skip_when_clean(
+        "step",
+        (Input(input), Output(state)),
+        |i: &Value<u32>, s: &mut Value<u32>| {
+            s.set(*i.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(0);
+    p.get_mut(input).set(5);
+    p.compute().unwrap();
+    p.compute().unwrap();
+    assert_eq!(reader_runs.get(), 2);
+    assert!(!p.get(state).is_updated());
+    p.compute().unwrap();
+    p.compute().unwrap();
+    assert_eq!(reader_runs.get(), 2);
+    assert_eq!(p.get(out).get_valid(), Some(&5));
+}
+
+#[test]
+fn break_before_writer_position_keeps_slot_dirty() {
+    let mut g = Graph::named("BreakBefore");
+    let state = g.slot::<Value<u32>>("state");
+    let gate = g.slot::<Value<bool>>("gate");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(gate);
+    g.stage(
+        "observe",
+        (Prev(state), Output(out)),
+        |s: &Value<u32>, o: &mut Value<u32>| {
+            o.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "maybe_stop",
+        (Input(gate), Input(out), Output(state)),
+        |g: &Value<bool>, o: &Value<u32>, s: &mut Value<u32>| {
+            if g.get_valid() == Some(&true) {
+                return Ok(Flow::Break);
+            }
+            s.set(*o.get_valid().unwrap() + 1);
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(0);
+    p.get_mut(gate).set(false);
+    p.compute().unwrap();
+    assert!(p.get(state).is_updated());
+    assert_eq!(p.get(out).get_valid(), Some(&0));
+    p.get_mut(gate).set(true);
+    p.compute().unwrap();
+    assert!(!p.get(state).is_updated());
+    assert_eq!(p.get(out).get_valid(), Some(&1));
+}
+
+#[test]
+fn break_by_an_earlier_stage_leaves_prev_slot_dirty() {
+    let mut g = Graph::named("EarlyBreak");
+    let state = g.slot::<Value<u32>>("state");
+    let gate = g.slot::<Value<bool>>("gate");
+    let tick = g.slot::<Value<u32>>("tick");
+    g.external(gate);
+    g.stage(
+        "guard",
+        (Input(gate), Output(tick)),
+        |g: &Value<bool>, t: &mut Value<u32>| {
+            if g.get_valid() == Some(&true) {
+                return Ok(Flow::Break);
+            }
+            t.set(1);
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "step",
+        (Input(tick), Prev(state), Output(state)),
+        |_t: &Value<u32>, _p: &Value<u32>, _s: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    assert!(matches!(
+        g.build(),
+        Err(GraphError::DuplicateSlotInStage { .. })
+    ));
+
+    let mut g = Graph::named("EarlyBreak");
+    let state = g.slot::<Value<u32>>("state");
+    let gate = g.slot::<Value<bool>>("gate");
+    let tick = g.slot::<Value<u32>>("tick");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(gate);
+    g.stage(
+        "guard",
+        (Input(gate), Output(tick)),
+        |g: &Value<bool>, t: &mut Value<u32>| {
+            if g.get_valid() == Some(&true) {
+                return Ok(Flow::Break);
+            }
+            t.set(1);
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "observe",
+        (Input(tick), Prev(state), Output(out)),
+        |_t: &Value<u32>, s: &Value<u32>, o: &mut Value<u32>| {
+            o.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "step",
+        (Input(out), Output(state)),
+        |o: &Value<u32>, s: &mut Value<u32>| {
+            s.set(*o.get_valid().unwrap() + 1);
+            Ok(Flow::Continue)
+        },
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(0);
+    p.get_mut(gate).set(false);
+    p.compute().unwrap();
+    assert!(p.get(state).is_updated());
+    p.get_mut(gate).set(true);
+    p.compute().unwrap();
+    assert!(
+        p.get(state).is_updated(),
+        "dirtiness preserved for next cycle"
+    );
+    assert!(!p.get(tick).is_updated());
+}
+
+#[test]
+fn external_write_between_cycles_is_seen_by_prev_reader() {
+    let runs = Rc::new(Cell::new(0u32));
+    let mut g = Graph::named("ExternalSet");
+    let state = g.slot::<Value<u32>>("state");
+    let out = g.slot::<Value<u32>>("out");
+    let rc = Rc::clone(&runs);
+    g.stage_skip_when_clean(
+        "observe",
+        (Prev(state), Output(out)),
+        move |s: &Value<u32>, o: &mut Value<u32>| {
+            rc.set(rc.get() + 1);
+            o.set(*s.get_valid().unwrap());
+            Ok(Flow::Continue)
+        },
+    );
+    g.stage(
+        "hold",
+        (Input(out), Output(state)),
+        |_o: &Value<u32>, _s: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    let mut p = g.build().unwrap();
+    p.get_mut(state).set(1);
+    p.compute().unwrap();
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 1);
+    p.set(state, Value::new());
+    p.get_mut(state).set(42);
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 2);
+    assert_eq!(p.get(out).get_valid(), Some(&42));
+    p.compute().unwrap();
+    assert_eq!(runs.get(), 2);
+}
+
+#[test]
+fn rejects_prev_read_of_unwritten_slot() {
+    let mut g = Graph::new();
+    let ext = g.slot::<Value<u32>>("ext");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(ext);
+    g.stage(
+        "read",
+        (Prev(ext), Output(out)),
+        |_e: &Value<u32>, _o: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    assert_eq!(
+        g.build().err(),
+        Some(GraphError::PrevWithoutWriter {
+            slot: "ext".into(),
+            reader: "read".into(),
+        })
+    );
+}
+
+#[test]
+fn contradictory_prev_and_downstream_read_is_a_cycle() {
+    let mut g = Graph::new();
+    let x = g.slot::<Value<u32>>("x");
+    let y = g.slot::<Value<u32>>("y");
+    let z = g.slot::<Value<u32>>("z");
+    g.stage(
+        "b",
+        (Input(z), Output(x), Output(y)),
+        |_z: &Value<u32>, _x: &mut Value<u32>, _y: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    g.stage(
+        "c",
+        (Prev(x), Input(y), Output(z)),
+        |_x: &Value<u32>, _y: &Value<u32>, _z: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    assert_eq!(g.build().err(), Some(GraphError::Cycle));
+}
+
+#[test]
+fn diagrams_distinguish_prev_edges() {
+    let mut g = Graph::named("PrevDiagram");
+    let state = g.slot::<Value<u32>>("state");
+    let out = g.slot::<Value<u32>>("out");
+    g.stage(
+        "observe",
+        (Prev(state), Output(out)),
+        |_s: &Value<u32>, _o: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    g.stage(
+        "step",
+        (Input(out), Output(state)),
+        |_o: &Value<u32>, _s: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    let p = g.build().unwrap();
+    let dot = p.dot();
+    assert!(
+        dot.contains("\"state\" -> \"observe\" [style=dashed, label=\"prev\"];"),
+        "{dot}"
+    );
+    assert!(dot.contains("\"out\" -> \"step\";"), "{dot}");
+    let json = p.diagram_json();
+    assert!(json.contains("\"kind\":\"prev\""), "{json}");
+    assert_eq!(json.matches("\"kind\":\"prev\"").count(), 1);
 }
