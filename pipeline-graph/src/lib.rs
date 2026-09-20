@@ -380,6 +380,16 @@ pub enum GraphError {
         /// Second stage found writing it.
         second: String,
     },
+    /// A node declared caller-fed ([`Graph::external`] / [`Graph::arg`]) is
+    /// written by a stage. Caller-fed nodes are produced by no stage; a stage
+    /// writer would be reset at the wrong time (`External`) or never observed
+    /// as dirty (`Arg`).
+    WriterOnCallerFed {
+        /// Name of the caller-fed node.
+        slot: String,
+        /// The stage that writes it.
+        writer: String,
+    },
     /// A node is read but produced by no stage and not declared external/arg.
     MissingProducer {
         /// Name of the unproduced node.
@@ -419,6 +429,10 @@ impl std::fmt::Display for GraphError {
             } => write!(
                 f,
                 "slot '{slot}' is written by multiple stages: '{first}' and '{second}'"
+            ),
+            GraphError::WriterOnCallerFed { slot, writer } => write!(
+                f,
+                "slot '{slot}' is declared external/arg (produced by no stage) but written by stage '{writer}'"
             ),
             GraphError::MissingProducer { slot, reader } => write!(
                 f,
@@ -529,8 +543,9 @@ impl Graph {
         }
     }
 
-    /// Mark a slot as externally fed: read by stages, written by none, and its
-    /// dirty state cleared each `compute()` (the analogue of `external = "..."`).
+    /// Mark a slot as externally fed: read by stages, written by none (a stage
+    /// `Output` on it is a build error), and its dirty state cleared each
+    /// `compute()` (the analogue of `external = "..."`).
     pub fn external<T>(&mut self, slot: Slot<T>) {
         self.store.nodes[slot.id as usize].role = Role::External;
     }
@@ -603,6 +618,12 @@ impl Graph {
             for k in 0..self.stages[six].ports.len() {
                 let (id, acc) = self.stages[six].ports[k];
                 if acc == Access::Output {
+                    if self.store.nodes[id as usize].is_caller_fed() {
+                        return Err(GraphError::WriterOnCallerFed {
+                            slot: self.store.nodes[id as usize].name.clone(),
+                            writer: self.stages[six].name.clone(),
+                        });
+                    }
                     if let Some(prev) = self.store.nodes[id as usize].writer {
                         return Err(GraphError::MultipleWriters {
                             slot: self.store.nodes[id as usize].name.clone(),

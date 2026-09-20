@@ -947,3 +947,64 @@ fn diagrams_distinguish_prev_edges() {
     assert!(json.contains("\"kind\":\"prev\""), "{json}");
     assert_eq!(json.matches("\"kind\":\"prev\"").count(), 1);
 }
+
+#[test]
+fn rejects_stage_writer_on_external_slot() {
+    let mut g = Graph::new();
+    let x = g.slot::<Value<u32>>("x");
+    let out = g.slot::<Value<u32>>("out");
+    g.external(x);
+    g.stage(
+        "w",
+        (Input(out), Output(x)),
+        |_o: &Value<u32>, _x: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    g.stage(
+        "r",
+        (Prev(x), Output(out)),
+        |_x: &Value<u32>, _o: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    assert_eq!(
+        g.build().err(),
+        Some(GraphError::WriterOnCallerFed {
+            slot: "x".into(),
+            writer: "w".into(),
+        })
+    );
+}
+
+#[test]
+fn rejects_stage_writer_on_arg_slot() {
+    let mut g = Graph::new();
+    let cfg = g.arg("cfg", 1u32);
+    let out = g.slot::<Value<u32>>("out");
+    g.stage(
+        "w",
+        (Input(out), Output(cfg)),
+        |_o: &Value<u32>, _c: &mut u32| Ok(Flow::Continue),
+    );
+    g.stage(
+        "r",
+        (Prev(cfg), Output(out)),
+        |_c: &u32, _o: &mut Value<u32>| Ok(Flow::Continue),
+    );
+    assert_eq!(
+        g.build().err(),
+        Some(GraphError::WriterOnCallerFed {
+            slot: "cfg".into(),
+            writer: "w".into(),
+        })
+    );
+}
+
+#[test]
+fn rejects_stage_writer_on_external_slot_without_prev() {
+    let mut g = Graph::new();
+    let x = g.slot::<Value<u32>>("x");
+    g.external(x);
+    g.stage("w", (Output(x),), |_x: &mut Value<u32>| Ok(Flow::Continue));
+    assert!(matches!(
+        g.build(),
+        Err(GraphError::WriterOnCallerFed { .. })
+    ));
+}

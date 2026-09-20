@@ -208,7 +208,8 @@ which is more testable and reusable.
 
 1. **intra-stage disjointness** — a stage may not list the same node twice (nor
    both read and write it; use `Output` and read through the `&mut`);
-2. **single-writer** — each node has ≤1 writing stage;
+2. **single-writer** — each node has ≤1 writing stage, and a caller-fed node
+   (`External`/`Arg`) has none (`GraphError::WriterOnCallerFed`);
 3. **missing-producer** — each `Input` node has a writer or is `External`/`Arg`;
    each `Prev` node has a writer (`GraphError::PrevWithoutWriter` otherwise);
 4. **acyclic** — topological sort must cover all stages, else `GraphError::Cycle`.
