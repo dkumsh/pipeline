@@ -1,4 +1,7 @@
 extern crate proc_macro;
+mod extend;
+
+use extend::{BaseSpec, ExtendInput, Extends, Extensible, Inherited, export_base, inherit};
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::TokenStream as TokenStream2;
@@ -13,6 +16,45 @@ use syn::{
 };
 #[proc_macro_attribute]
 pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let attr_tokens = TokenStream2::from(attr.clone());
+    let attr_args = parse_macro_input!(attr as PipelineArgs);
+    let mut module = parse_macro_input!(item as ItemMod);
+
+    // `extends`: the base's description is only available through its hidden
+    // macro, so continue in `__pipeline_extend`.
+    if let Some(extends) = &attr_args.extends {
+        let base = &extends.path;
+        let krate = main_crate_ident();
+        let root = (krate != "crate").then(|| quote! { :: });
+        return quote! {
+            #base! { #root #krate::__pipeline_extend, { #attr_tokens } #module }
+        }
+        .into();
+    }
+
+    let stages = extract_stages(&mut module);
+    expand_pipeline(attr_args, module, stages, Inherited::default())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Second half of `#[pipeline(extends = "...")]`. Not public API.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __pipeline_extend(input: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(input as ExtendInput);
+    let local = extract_stages(&mut input.module);
+    inherit(&mut input, &local)
+        .and_then(|mut inherited| {
+            let mut stages = std::mem::take(&mut inherited.stages);
+            stages.extend(local);
+            expand_pipeline(input.attr, input.module, stages, inherited)
+        })
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn main_crate_ident() -> Ident {
     // Generated code references runtime support (`Reset`, the default `Error`)
     // through the `pipeline-dsl` front-end, which re-exports them. We resolve the
     // caller's name for that crate so a dependency rename works; `crate_name`
@@ -20,14 +62,22 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
     // normalized package name (no lib-name override, unlike `pipeline-core`).
     // Targeting the front-end (not `pipeline-core`) is what lets a `#[pipeline]`
     // user depend on `pipeline-dsl` alone.
-    let main_crate_ident = match crate_name("pipeline-dsl") {
+    match crate_name("pipeline-dsl") {
         Ok(FoundCrate::Itself) => format_ident!("crate"),
         Ok(FoundCrate::Name(name)) => format_ident!("{}", name),
         Err(_) => format_ident!("pipeline_dsl"),
-    };
-    // Parse the attribute arguments and the module item
-    let attr_args = parse_macro_input!(attr as PipelineArgs);
-    let mut module = parse_macro_input!(item as ItemMod);
+    }
+}
+
+/// Generate the pipeline for `stages`: the inherited ones first (their paths are
+/// in `inherited`), then those defined in `module`.
+fn expand_pipeline(
+    attr_args: PipelineArgs,
+    mut module: ItemMod,
+    stages: Vec<ItemFn>,
+    inherited: Inherited,
+) -> syn::Result<TokenStream2> {
+    let main_crate_ident = main_crate_ident();
     let mod_ident = module.ident.clone();
 
     let pipeline_name = attr_args.name;
@@ -36,15 +86,9 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
     let constructor_args = attr_args.args;
     let context_names = &attr_args.context_names;
 
-    // Extract public functions annotated with #[stage]
-    let stages = extract_stages(&mut module);
-
     // Infer the context types from the stages.  Multiple context names are supported.
     let context_params: Vec<(Ident, Type)> = if !attr_args.context_names.is_empty() {
-        match infer_context_types(&stages, &attr_args.context_names) {
-            Ok(v) => v,
-            Err(e) => return e.to_compile_error().into(),
-        }
+        infer_context_types(&stages, &attr_args.context_names, &inherited)?
     } else {
         Vec::new()
     };
@@ -60,21 +104,20 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Perform Dependency Analysis and Topological Sort
     // Pass constructor_args into generate_compute_calls so it can detect missing inputs.
-    let (compute_calls, prev_slots) = match generate_compute_calls(
+    let reset_on_break = attr_args.reset_on_break.unwrap_or(false);
+    let (compute_calls, prev_slots) = generate_compute_calls(
         &stages,
         context_names,
         &mod_ident,
         &constructor_args,
         &attr_args.external_names,
         attr_args.break_ty.as_ref(),
-        attr_args.reset_on_break,
+        reset_on_break,
         attr_args.stats,
         &error_ty,
         &main_crate_ident,
-    ) {
-        Ok(calls) => calls,
-        Err(e) => return e.to_compile_error().into(),
-    };
+        &inherited,
+    )?;
 
     // Collect the fields whose per-cycle dirty state the pipeline must clear at the
     // end of each `compute()`. This is every stage-written field, plus every field
@@ -136,16 +179,33 @@ pub fn pipeline(attr: TokenStream, item: TokenStream) -> TokenStream {
         &stage_names,
     );
 
+    let base_macro = (attr_args.extensible != Extensible::No).then(|| {
+        let spec = BaseSpec {
+            name: &pipeline_name,
+            generics: pipeline_generics,
+            args: &constructor_args,
+            context: &context_params,
+            external: &attr_args.external_names,
+            fields: &fields,
+            error_ty: &error_ty,
+            break_ty: attr_args.break_ty.as_ref(),
+            reset_on_break,
+            stages: &stages,
+            inherited: &inherited.paths,
+        };
+        export_base(&mut module, &spec, attr_args.extensible)
+    });
+
     // Reconstruct the module with stages unmodified
-    let output = quote! {
+    Ok(quote! {
         #module
 
         #struct_def
 
         #impl_block
-    };
 
-    output.into()
+        #base_macro
+    })
 }
 
 /// Parsed arguments for the `#[pipeline]` attribute.  The `context_names` field
@@ -159,10 +219,14 @@ struct PipelineArgs {
     external_names: Vec<Ident>,
     error_ty: Option<Type>,
     break_ty: Option<Type>,
-    reset_on_break: bool,
+    reset_on_break: Option<bool>,
     constructor_manual: bool,
     /// Bare `stats` flag: generate per-stage stats fields + methods.
     stats: bool,
+    extensible: Extensible,
+    extends: Option<Extends>,
+    /// Base stages to leave out; only valid with `extends`.
+    disable: Vec<Ident>,
 }
 
 impl Parse for PipelineArgs {
@@ -174,15 +238,23 @@ impl Parse for PipelineArgs {
         let mut external_names: Vec<Ident> = Vec::new();
         let mut error_ty = None;
         let mut break_ty: Option<Type> = None;
-        let mut reset_on_break = false;
+        let mut reset_on_break = None;
         let mut constructor_manual = false;
         let mut stats = false;
+        let mut extensible = Extensible::No;
+        let mut extends = None;
+        let mut disable: Vec<Ident> = Vec::new();
+        let mut disable_span = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            // `stats` is a bare flag (no `= value`).
-            if key == "stats" && !input.peek(syn::Token![=]) {
-                stats = true;
+            // `stats` and `extensible` are bare flags (no `= value`).
+            if (key == "stats" || key == "extensible") && !input.peek(syn::Token![=]) {
+                if key == "stats" {
+                    stats = true;
+                } else {
+                    extensible = Extensible::Crate;
+                }
                 if input.peek(syn::Token![,]) {
                     input.parse::<syn::Token![,]>()?;
                 }
@@ -237,7 +309,7 @@ impl Parse for PipelineArgs {
             } else if key == "reset_on_break" {
                 let value: LitStr = input.parse()?;
                 let v = value.value();
-                reset_on_break = match v.as_str() {
+                reset_on_break = Some(match v.as_str() {
                     "true" | "True" | "TRUE" => true,
                     "false" | "False" | "FALSE" => false,
                     _ => {
@@ -246,7 +318,32 @@ impl Parse for PipelineArgs {
                             "reset_on_break must be 'true' or 'false'",
                         ));
                     }
+                });
+            } else if key == "extensible" {
+                let value: LitStr = input.parse()?;
+                extensible = match value.value().as_str() {
+                    "crate" => Extensible::Crate,
+                    "pub" => Extensible::Public,
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            value,
+                            "extensible must be 'crate' (same as the bare flag) or 'pub'",
+                        ));
+                    }
                 };
+            } else if key == "extends" {
+                let value: LitStr = input.parse()?;
+                extends = Some(Extends::parse_lit(&value)?);
+            } else if key == "disable" {
+                let value: LitStr = input.parse()?;
+                disable = value
+                    .value()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Ident::new(s, value.span()))
+                    .collect();
+                disable_span = Some(value.span());
             } else if key == "constructor" {
                 let value: LitStr = input.parse()?;
                 match value.value().as_str() {
@@ -262,7 +359,7 @@ impl Parse for PipelineArgs {
             } else {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "Expected 'name', 'generics', 'args', 'context', 'external', 'error', 'controlflow_break', 'reset_on_break', 'constructor', or 'stats' in pipeline attribute",
+                    "Expected 'name', 'generics', 'args', 'context', 'external', 'error', 'controlflow_break', 'reset_on_break', 'constructor', 'extensible', 'extends', 'disable', or 'stats' in pipeline attribute",
                 ));
             }
             if input.peek(syn::Token![,]) {
@@ -277,6 +374,15 @@ impl Parse for PipelineArgs {
             )
         })?;
 
+        if let Some(span) = disable_span
+            && extends.is_none()
+        {
+            return Err(syn::Error::new(
+                span,
+                "`disable` names stages of a base pipeline; it requires `extends`",
+            ));
+        }
+
         Ok(PipelineArgs {
             name,
             generics,
@@ -288,6 +394,9 @@ impl Parse for PipelineArgs {
             reset_on_break,
             constructor_manual,
             stats,
+            extensible,
+            extends,
+            disable,
         })
     }
 }
@@ -336,12 +445,16 @@ use syn::punctuated::Punctuated;
 /// - Mutability differences themselves are OK (handled via escalation); **type**
 ///   differences in `T` are not.
 ///
+/// Inherited stages name context types through the base's aliases, so a type
+/// taken from one is final and local spellings of it are left to the compiler.
+///
 /// Returns:
 /// - `Ok(Vec<(Ident, Type)>)` on success,
 /// - `Err(syn::Error)` with a detailed message on missing/conflicting contexts.
 fn infer_context_types(
     stages: &[ItemFn],
     context_names: &[Ident],
+    inherited: &Inherited,
 ) -> syn::Result<Vec<(Ident, Type)>> {
     use std::collections::{BTreeMap, BTreeSet};
     use syn::{FnArg, PatType, TypeReference};
@@ -351,6 +464,7 @@ fn infer_context_types(
         underlying_types: BTreeSet<String>, // pretty-printed underlying types we've seen
         representative_underlying: Option<Type>,
         needs_mut: bool,
+        from_base: bool,
     }
 
     let mut per_ctx: BTreeMap<String, Seen> = BTreeMap::new();
@@ -361,12 +475,14 @@ fn infer_context_types(
                 underlying_types: BTreeSet::new(),
                 representative_underlying: None,
                 needs_mut: false,
+                from_base: false,
             },
         );
     }
 
     // Walk stages and collect type info for each context
     for stage in stages {
+        let is_inherited = inherited.paths.contains_key(&stage.sig.ident.to_string());
         for input in &stage.sig.inputs {
             if let FnArg::Typed(PatType {
                 attrs,
@@ -386,6 +502,14 @@ fn infer_context_types(
                         other => (other.clone(), false),
                     };
 
+                    if is_mut {
+                        seen.needs_mut = true;
+                    }
+                    if seen.from_base && !is_inherited {
+                        continue;
+                    }
+                    seen.from_base |= is_inherited;
+
                     // Canonicalize the pretty-printed type to reduce false mismatches due to whitespace.
                     let ty_str = quote!(#under_ty)
                         .to_string()
@@ -394,9 +518,6 @@ fn infer_context_types(
 
                     if seen.representative_underlying.is_none() {
                         seen.representative_underlying = Some(under_ty);
-                    }
-                    if is_mut {
-                        seen.needs_mut = true;
                     }
                 }
             }
@@ -943,6 +1064,7 @@ fn generate_compute_calls(
     stats: bool,
     error_ty: &Type,
     main_crate_ident: &Ident,
+    inherited: &Inherited,
 ) -> syn::Result<(Vec<proc_macro2::TokenStream>, HashSet<String>)> {
     // Stage name -> its index into `__stage_stats` (module/registration order),
     // matching the init order built in `generate_impl`.
@@ -1148,6 +1270,17 @@ fn generate_compute_calls(
             .iter()
             .any(|c| c == &format_ident!("{}", read_var));
         if !var_writers.contains_key(read_var) && !is_arg && !is_ctx {
+            if let Some(writer) = inherited.disabled_writers.get(read_var) {
+                return Err(syn::Error::new(
+                    *span,
+                    format!(
+                        "variable '{read_var}' is read by stage '{}' but its writer '{writer}' is \
+                         disabled; add a stage that writes it, declare it `external`, or disable \
+                         its readers too",
+                        first_reader(stages, read_var)
+                    ),
+                ));
+            }
             return Err(syn::Error::new(
                 *span,
                 format!(
@@ -1251,8 +1384,10 @@ fn generate_compute_calls(
         .flat_map(|s| s.inputs.iter().chain(&s.prev_inputs).cloned())
         .collect();
     for (var_name, writer_stage) in &var_writers {
+        // An inherited output may have lost its reader to `disable`.
         if !all_reads.contains(var_name)
             && !output_unused.contains(var_name)
+            && !inherited.paths.contains_key(&writer_stage.to_string())
             && let Some(span) = writer_spans.get(var_name)
         {
             return Err(syn::Error::new(
@@ -1273,6 +1408,11 @@ fn generate_compute_calls(
             .iter()
             .find(|s| s.sig.ident == stage_info.name)
             .expect("Stage function not found");
+
+        let stage_path = match inherited.paths.get(&stage_name.to_string()) {
+            Some(path) => path.clone(),
+            None => quote! { #mod_ident::#stage_name },
+        };
 
         let args = stage
             .sig
@@ -1346,7 +1486,7 @@ fn generate_compute_calls(
         // Build call based on return type, with optional ControlFlow handling.
         let call = match &stage.sig.output {
             syn::ReturnType::Default => {
-                quote! { #mod_ident::#stage_name(#(#args),*); }
+                quote! { #stage_path(#(#args),*); }
             }
             syn::ReturnType::Type(_, ty) => {
                 if is_result_of_controlflow(ty) {
@@ -1363,7 +1503,7 @@ fn generate_compute_calls(
                         quote! {}
                     };
                     quote! {
-                        match #mod_ident::#stage_name(#(#args),*)? {
+                        match #stage_path(#(#args),*)? {
                             ::std::ops::ControlFlow::Continue(()) => {},
                             ::std::ops::ControlFlow::Break(b) => {
                                 #break_cleanup
@@ -1384,7 +1524,7 @@ fn generate_compute_calls(
                         quote! {}
                     };
                     quote! {
-                        match #mod_ident::#stage_name(#(#args),*) {
+                        match #stage_path(#(#args),*) {
                             ::std::ops::ControlFlow::Continue(()) => {},
                             ::std::ops::ControlFlow::Break(b) => {
                                 #break_cleanup
@@ -1393,9 +1533,9 @@ fn generate_compute_calls(
                         }
                     }
                 } else if is_result_type(ty) {
-                    quote! { #mod_ident::#stage_name(#(#args),*)?; }
+                    quote! { #stage_path(#(#args),*)?; }
                 } else {
-                    quote! { #mod_ident::#stage_name(#(#args),*); }
+                    quote! { #stage_path(#(#args),*); }
                 }
             }
         };
@@ -1453,7 +1593,34 @@ fn generate_compute_calls(
         compute_calls.push(quote! { #(#pre_resets)* #wrapped });
     }
 
+    if !inherited.paths.is_empty() {
+        // A base slot type may offer `is_updated()` only through the trait,
+        // which need not be imported where the derived pipeline is defined.
+        compute_calls.insert(
+            0,
+            quote! {
+                #[allow(unused_imports)]
+                use #main_crate_ident::Updated as _;
+            },
+        );
+    }
+
     Ok((compute_calls, prev_slots))
+}
+
+/// Name of the first stage that reads `var`, for diagnostics.
+fn first_reader(stages: &[ItemFn], var: &str) -> String {
+    stages
+        .iter()
+        .find(|s| {
+            s.sig.inputs.iter().any(|input| {
+                matches!(input, FnArg::Typed(PatType { attrs, pat, .. })
+                    if matches!(&**pat, syn::Pat::Ident(p)
+                        if normalized_target_ident(attrs, &p.ident) == var))
+            })
+        })
+        .map(|s| s.sig.ident.to_string())
+        .unwrap_or_default()
 }
 
 /// Returns true if the provided type is a `Result<_, _>`.

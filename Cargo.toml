@@ -30,7 +30,7 @@ pipeline-diagram = { path = "pipeline-diagram", version = "0.9" }
 pipeline-macros = { path = "pipeline-macros", version = "=0.9.1" }
 
 chrono = "0.4"
-syn = { version = "2.0", features = ["full", "extra-traits"] }
+syn = { version = "2.0", features = ["full", "extra-traits", "visit", "visit-mut"] }
 quote = "1.0"
 proc-macro2 = "1.0"
 thiserror = "2.0"

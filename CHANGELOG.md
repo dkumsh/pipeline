@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `pipeline-dsl`: **pipeline extension**. `#[pipeline(extends = "path::to::base",
+  disable = "stage_a, stage_b")]` builds an independent pipeline from one marked
+  `extensible` (or `extensible = "pub"` for use from other crates): it inherits
+  the base's stages and inputs, leaves out the disabled stages, and adds or
+  replaces stages from its own module. Generic bases are supported
+  (`extends = "base<T, 4>"`), and a derived pipeline can be a base itself. A
+  disabled stage whose output is still read is a compile error.
+
 ## [0.9.1] - 2026-09-20
 
 ### Fixed

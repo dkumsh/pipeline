@@ -1,0 +1,5 @@
+error: cannot disable 'reprot': base pipeline 'Base' has no such stage (stages: load, add_fee, report)
+  --> tests/ui/extends_unknown_stage.rs:17:58
+   |
+17 | #[pipeline(name = "Derived", extends = "base", disable = "reprot")]
+   |                                                          ^^^^^^^^

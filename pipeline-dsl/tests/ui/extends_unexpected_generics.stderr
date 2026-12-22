@@ -1,0 +1,5 @@
+error: base pipeline 'Base' expects 0 generic argument(s) but `extends` gives 1; it has no generic parameters
+  --> tests/ui/extends_unexpected_generics.rs:17:40
+   |
+17 | #[pipeline(name = "Derived", extends = "base<u32>")]
+   |                                        ^^^^^^^^^^^

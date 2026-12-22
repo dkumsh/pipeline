@@ -1,0 +1,15 @@
+error[E0277]: the trait bound `T: Clone` is not satisfied
+  --> tests/ui/extends_missing_bound.rs:10:12
+   |
+10 |     pub fn load<T: Clone, const N: usize>(raw: &Value<T>, #[unused] out: &mut Value<[T; N]>) {}
+   |            ^^^^ the trait `Clone` is not implemented for `T`
+...
+13 | #[pipeline(name = "Derived", generics = "<T>", extends = "base<T, 4>")]
+   | ----------------------------------------------------------------------- in this attribute macro expansion
+   |
+note: required by a bound in `load`
+  --> tests/ui/extends_missing_bound.rs:10:20
+   |
+10 |     pub fn load<T: Clone, const N: usize>(raw: &Value<T>, #[unused] out: &mut Value<[T; N]>) {}
+   |                    ^^^^^ required by this bound in `load`
+   = note: this error originates in the macro `base` which comes from the expansion of the attribute macro `pipeline` (in Nightly builds, run with -Z macro-backtrace for more info)

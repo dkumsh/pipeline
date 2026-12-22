@@ -1,0 +1,10 @@
+error: Cycle detected in stage dependencies
+  --> tests/ui/extends_cycle.rs:5:1
+   |
+ 5 | #[pipeline(name = "Base", external = "raw", extensible)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+17 | #[pipeline(name = "Derived", extends = "base", disable = "load")]
+   | ----------------------------------------------------------------- in this attribute macro expansion
+   |
+   = note: this error originates in the macro `::pipeline_dsl::__pipeline_extend` which comes from the expansion of the attribute macro `pipeline` (in Nightly builds, run with -Z macro-backtrace for more info)

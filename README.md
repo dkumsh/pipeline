@@ -48,6 +48,11 @@ the slot's writer, with the slot's dirtiness carried into the next cycle so
 `skip_when_clean` readers wake exactly when the state changed. Each `compute()`
 stays a DAG. See [`docs/previous-epoch-reads-rfc.md`](docs/previous-epoch-reads-rfc.md).
 
+**Extending a pipeline (static front-end).** `#[pipeline(extends = "path::to::base",
+disable = "stage")]` builds a new pipeline from one marked `extensible`: inherit
+its stages, leave some out, replace or add others — also across crates and with
+generics. See [`pipeline-dsl`](pipeline-dsl#extending-a-pipeline-extensible-extends-disable).
+
 For a real-world application shape — async I/O at the edges (subscribe → update
 inputs → recompute → publish) wrapped around the sync engine — see the
 [`async_harness`](pipeline-example/examples/async_harness.rs) example: the

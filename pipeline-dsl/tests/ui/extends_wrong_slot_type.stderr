@@ -1,0 +1,24 @@
+error[E0308]: mismatched types
+  --> tests/ui/extends_wrong_slot_type.rs:5:1
+   |
+ 5 |   #[pipeline(name = "Base", external = "raw", extensible)]
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&Value<String>`, found `&Value<u32>`
+...
+17 |   #[pipeline(name = "Derived", extends = "base")]
+   |   ----------------------------------------------- in this attribute macro expansion
+18 |   mod derived {
+   |  _____-
+19 | |     use super::*;
+20 | |
+21 | |     #[stage]
+22 | |     pub fn tax(total: &Value<String>, #[unused] tax: &mut Value<u32>) {}
+   | |______________- arguments to this function are incorrect
+   |
+   = note: expected reference `&Value<String>`
+              found reference `&Value<u32>`
+note: function defined here
+  --> tests/ui/extends_wrong_slot_type.rs:22:12
+   |
+22 |     pub fn tax(total: &Value<String>, #[unused] tax: &mut Value<u32>) {}
+   |            ^^^ ---------------------
+   = note: this error originates in the macro `::pipeline_dsl::__pipeline_extend` which comes from the expansion of the attribute macro `pipeline` (in Nightly builds, run with -Z macro-backtrace for more info)

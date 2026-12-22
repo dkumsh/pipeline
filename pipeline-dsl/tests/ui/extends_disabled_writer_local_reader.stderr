@@ -1,0 +1,5 @@
+error: variable 'total' is read by stage 'tax' but its writer 'add_fee' is disabled; add a stage that writes it, declare it `external`, or disable its readers too
+  --> tests/ui/extends_disabled_writer_local_reader.rs:22:16
+   |
+22 |     pub fn tax(total: &Value<u32>, #[unused] tax: &mut Value<u32>) {}
+   |                ^^^^^

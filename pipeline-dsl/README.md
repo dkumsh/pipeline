@@ -60,9 +60,10 @@ no second dependency required.
 
 ## Attribute summary
 
-- `#[pipeline(name="…", args="…", context="…", external="…", error="…", controlflow_break="…", constructor="…", stats)]`
+- `#[pipeline(name="…", args="…", context="…", external="…", error="…", controlflow_break="…", constructor="…", stats, extensible, extends="…", disable="…")]`
   — declares the pipeline container; `args`/`context`/`external` describe inputs;
-  the bare `stats` flag opts into per-stage stats (below).
+  the bare `stats` flag opts into per-stage stats (below);
+  `extensible`/`extends`/`disable` build one pipeline from another (below).
 - `#[stage]` — marks a function as a stage; `#[stage(skip_when_clean)]` opts it
   into demand-driven scheduling (below). Parameter attributes: `#[rename = "field"]`,
   `#[skip_reset]`, `#[unused]`, `#[state]`, `#[prev]` (feedback, below).
@@ -189,6 +190,79 @@ Add the `stats` flag to measure it — `#[pipeline(name = "P", stats)]` generate
 see how often each stage actually does work. Without `stats`, no stats fields or
 methods are generated (zero cost); skipping still works. See the runnable
 [`demand_driven`](../pipeline-example/examples/demand_driven.rs) example.
+
+### Extending a pipeline: `extensible`, `extends`, `disable`
+
+Build a new pipeline from an existing one: inherit its stages, leave some out,
+and add your own. The base opts in with `extensible`:
+
+```rust
+#[pipeline(name = "Base", external = "raw", extensible)]
+pub mod base {
+    use super::*;
+    #[stage] pub fn load(raw: &Value<f64>, price: &mut Value<f64>) { /* … */ }
+    #[stage] pub fn add_fee(price: &Value<f64>, total: &mut Value<f64>) { /* … */ }
+    #[stage] pub fn report(total: &Value<f64>, #[unused] text: &mut Value<String>) { /* … */ }
+}
+
+#[pipeline(name = "Taxed", extends = "crate::base", disable = "report")]
+mod taxed {
+    use super::*;
+    #[stage] pub fn tax(total: &Value<f64>, #[unused] tax: &mut Value<f64>) { /* … */ }
+}
+```
+
+`Taxed` is an independent struct with its own fields (`raw`, `price`, `total`,
+`tax`); its `compute()` calls the base's stage functions directly. The usual
+checks (single writer, missing producer, cycles) run over the combined stages.
+
+**Disabling a stage** removes it entirely. If an active stage still reads its
+output, that is a compile error until you do one of:
+
+- add a stage that writes the slot (reusing the disabled stage's name is fine —
+  that is how you *replace* a stage);
+- declare the slot `external` in the derived pipeline and feed it yourself;
+- disable its readers too.
+
+**What is inherited**
+
+- Stages with all their modifiers (`skip_when_clean`, `#[prev]`, `#[state]`,
+  `#[skip_reset]`, …).
+- `args`, `context` and `external`, minus those no active stage uses. Inherited
+  ones come first in `new(…)` / `compute(…)`, then the derived pipeline's own.
+  Naming an inherited input in the derived header gives it that role instead.
+- `error`, `controlflow_break` and `reset_on_break`, unless the derived pipeline
+  sets them. A base break type is kept even if no active stage breaks.
+- Not inherited: `name`, `generics`, `constructor`, `stats`, `extensible`.
+
+An inherited output needs no reader, so disabling a reader never forces you to
+touch the base. Ties in the execution order go to inherited stages first. A
+`Break` from an inherited stage also stops your stages scheduled after it.
+
+**Generics.** Pass the base's parameters in `extends`: forward them, fix them, or
+mix. Bounds are not copied; declare the ones the base needs.
+
+```rust
+#[pipeline(name = "Wide", generics = "<T: Num, const N: usize>", extends = "crate::base<T, N>")]
+#[pipeline(name = "Fixed", extends = "crate::base<f64, 4>")]
+```
+
+**Across crates.** `extensible` allows extension within the crate; use
+`extensible = "pub"` for a public base. This exports a hidden macro named after
+the pipeline, so two public bases in one crate need different `name`s. A derived
+pipeline can be `extensible` too.
+
+**Requirements on an extensible base**
+
+- Its stage functions must be visible where the derived pipeline is defined.
+- A context type with a lifetime must show it: `&mut Ctx<'_>`, not `&mut Ctx`.
+- It must be defined at module level, not inside a function body.
+
+Runnable examples: [`extend_add_disable`](../pipeline-example/examples/extend_add_disable.rs),
+[`extend_replace`](../pipeline-example/examples/extend_replace.rs),
+[`extend_generics`](../pipeline-example/examples/extend_generics.rs),
+[`extend_contexts`](../pipeline-example/examples/extend_contexts.rs),
+[`extend_chain`](../pipeline-example/examples/extend_chain.rs).
 
 See the repository for the full guide (binding rules, multiple contexts,
 generics, diagrams, diagnostics).

@@ -52,3 +52,8 @@ examples:
     cargo run --example early_break
     cargo run --example moving_average
     cargo run --example reset
+    cargo run --example extend_add_disable
+    cargo run --example extend_replace
+    cargo run --example extend_generics
+    cargo run --example extend_contexts
+    cargo run --example extend_chain

@@ -1,0 +1,5 @@
+error: variable 'tax' is written by stage 'tax' but never read by any stage
+  --> tests/ui/extends_unread_local_output.rs:22:36
+   |
+22 |     pub fn tax(total: &Value<u32>, tax: &mut Value<u32>) {}
+   |                                    ^^^

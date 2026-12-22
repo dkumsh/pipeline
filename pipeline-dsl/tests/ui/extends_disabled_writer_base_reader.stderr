@@ -1,0 +1,7 @@
+error: variable 'total' is read by stage 'report' but its writer 'add_fee' is disabled; add a stage that writes it, declare it `external`, or disable its readers too
+  --> tests/ui/extends_disabled_writer_base_reader.rs:17:40
+   |
+17 | #[pipeline(name = "Derived", extends = "base", disable = "add_fee")]
+   |                                        ^^^^^^
+   |
+   = note: this error originates in the macro `::pipeline_dsl::__pipeline_extend` which comes from the expansion of the attribute macro `pipeline` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,5 @@
+error: `disable` names stages of a base pipeline; it requires `extends`
+  --> tests/ui/extends_disable_without_extends.rs:17:40
+   |
+17 | #[pipeline(name = "Derived", disable = "report")]
+   |                                        ^^^^^^^^

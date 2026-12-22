@@ -1,0 +1,7 @@
+error: cannot find macro `base` in this scope
+  --> tests/ui/extends_not_extensible.rs:17:40
+   |
+17 | #[pipeline(name = "Derived", extends = "base")]
+   |                                        ^^^^^^
+   |
+   = note: `base` is in scope, but it is a module, not a macro

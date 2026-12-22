@@ -1,0 +1,5 @@
+error: base pipeline 'Base' expects 2 generic argument(s) but `extends` gives 1; its generic parameters are <T, N>
+  --> tests/ui/extends_generics_count.rs:13:65
+   |
+13 | #[pipeline(name = "Derived", generics = "<T: Clone>", extends = "base<T>")]
+   |                                                                 ^^^^^^^^^

@@ -1,0 +1,5 @@
+error: variable 'total' is written by multiple stages: 'add_fee' and 'discount'
+  --> tests/ui/extends_second_writer.rs:22:41
+   |
+22 |     pub fn discount(price: &Value<u32>, total: &mut Value<u32>) {}
+   |                                         ^^^^^

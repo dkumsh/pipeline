@@ -13,6 +13,10 @@
 //! [`pipeline-core`]: https://crates.io/crates/pipeline-core
 pub use pipeline_macros::{pipeline, stage};
 
+// Target of the code generated for `#[pipeline(extends = "...")]`.
+#[doc(hidden)]
+pub use pipeline_macros::__pipeline_extend;
+
 // Re-export the value layer so `#[pipeline]` users need only this one crate.
 // `Reset` and `Error` are what the generated code references; the value types
 // are re-exported for caller convenience (`pipeline_dsl::Vector`). `StageStats`

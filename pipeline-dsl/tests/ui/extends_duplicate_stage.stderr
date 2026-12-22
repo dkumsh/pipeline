@@ -1,0 +1,5 @@
+error: stage 'report' already exists in base pipeline 'Base'; add it to `disable` to replace it, or use a different name
+  --> tests/ui/extends_duplicate_stage.rs:22:12
+   |
+22 |     pub fn report(total: &Value<u32>, #[unused] text: &mut Value<String>) {}
+   |            ^^^^^^
